@@ -1,0 +1,798 @@
+import Foundation
+import SwiftUI
+import UIKit
+import Combine
+import CryptoKit
+import Photos
+import PhotosUI
+
+/// Application coordinator: screen state, lock lifecycle, camera session ownership,
+/// imports, exports, password changes and cleanup.
+///
+/// All public methods are intended to be called on the main thread. Long-running service
+/// work happens on dedicated queues and resumes callbacks on the main queue.
+final class AppModel: NSObject, ObservableObject {
+    enum Screen: Equatable {
+        case calculator
+        case vault
+        case camera
+    }
+
+    // MARK: - Published UI state
+
+    @Published var screen: Screen = .calculator
+    @Published var isCovered = false
+    @Published private(set) var calculatorResetID = UUID()
+    @Published private(set) var isDefaultGalleryPassword = true
+    @Published private(set) var isDefaultExportPassword = true
+    @Published private(set) var importProgress: ImportProgressInfo?
+    @Published private(set) var exportProgress: ExportProgressInfo?
+    @Published var shareRequest: ExportShareRequest?
+    @Published var alert: AppAlert?
+    @Published var categoryFocusRequest: CategoryFocusRequest?
+    /// True from the moment the user exits the camera until saves/teardown complete.
+    @Published private(set) var isStoppingCamera = false
+
+    // MARK: - Services
+
+    let settings: SettingsStore
+    let passwords: PasswordService
+    let paths: VaultPaths
+    let repository: VaultRepository
+    let hardware: CameraHardwareService
+    let cameraService: CameraService
+    let exporter: ArchiveExporter
+    let volumeMonitor: VolumeButtonMonitor
+
+    // MARK: - Private state
+
+    private var importTask: Task<Void, Never>?
+    private var exportCancelled = false
+    /// Changes on every unlock and hard lock. Async import callbacks from an older epoch
+    /// are ignored so they can never update a new session's UI.
+    private var vaultEpoch = UUID()
+
+    // MARK: - Lifecycle
+
+    override init() {
+        let paths = VaultPaths()
+        let hardware = CameraHardwareService()
+        let cameraService = CameraService(hardware: hardware, paths: paths)
+        let exporter = ArchiveExporter(exportTempDirectory: paths.exportTempDirectory)
+
+        self.paths = paths
+        self.settings = SettingsStore()
+        self.passwords = PasswordService()
+        self.repository = VaultRepository(paths: paths)
+        self.hardware = hardware
+        self.cameraService = cameraService
+        self.exporter = exporter
+        self.volumeMonitor = VolumeButtonMonitor.shared
+
+        super.init()
+        bootstrap()
+        wireServices()
+        registerLifecycleObservers()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func bootstrap() {
+        do {
+            isDefaultGalleryPassword = try passwords.bootstrapGalleryIfNeeded()
+        } catch {
+            isDefaultGalleryPassword = true
+        }
+        do {
+            try passwords.bootstrapExportPasswordIfNeeded()
+        } catch {
+            // The export sheet surfaces a clear error if the export password is unavailable.
+        }
+        isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+
+        do {
+            try paths.prepare()
+        } catch {
+            // Storage errors are surfaced when the user tries to unlock the vault.
+        }
+        SecureFileStore.removeContents(of: paths.exportTempDirectory)
+
+        // Drop lenses that are unavailable or incompatible with this device while keeping
+        // the user's valid choices. An empty selection is allowed and falls back at runtime.
+        let sanitized = hardware.sanitizeSelection(settings.selectedLenses)
+        if !sanitized.isEmpty, sanitized != settings.selectedLenses {
+            settings.selectedLenses = sanitized
+        }
+    }
+
+    private func wireServices() {
+        cameraService.mediaDelivery = { [weak self] pending, completion in
+            guard let self = self else {
+                completion(false)
+                return
+            }
+            self.deliverCameraMedia(pending, completion: completion)
+        }
+        cameraService.onError = { [weak self] error in
+            self?.handleCameraError(error)
+        }
+    }
+
+    private func registerLifecycleObservers() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleProtectedDataUnavailable),
+            name: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil
+        )
+    }
+
+    // MARK: - Lock / unlock
+
+    /// Called from the calculator's `=` key with the pure-digit candidate. Returns true only
+    /// when the password is correct and the vault unlocked; wrong passwords return false
+    /// without revealing anything so the calculator performs a normal calculation.
+    func attemptUnlock(with candidate: String) -> Bool {
+        guard screen == .calculator else { return false }
+
+        let masterKey: SymmetricKey
+        do {
+            masterKey = try passwords.unlockGalleryMasterKey(with: candidate)
+        } catch {
+            return false
+        }
+
+        do {
+            try repository.unlock(with: masterKey)
+        } catch {
+            // The password was correct but storage failed. Do not misreport it as a wrong
+            // password; show a neutral storage error and leave the calculator usable.
+            alert = AppAlert(title: "无法打开图库", message: error.localizedDescription)
+            return false
+        }
+
+        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword()
+        isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+        vaultEpoch = UUID()
+        let epoch = vaultEpoch
+        alert = nil
+        screen = .vault
+        UIApplication.shared.isIdleTimerDisabled = false
+        exporter.cleanupIdleTempDirectories()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
+            self.repository.cleanupTransientDirectories()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
+            self.repository.recoverPendingWorkingFiles()
+        }
+        return true
+    }
+
+    // MARK: - Passwords
+
+    func currentExportPassword() -> String? {
+        try? passwords.currentExportPassword()
+    }
+
+    func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
+        try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword)
+        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword()
+    }
+
+    func changeExportPassword(oldPassword: String, newPassword: String) throws {
+        try passwords.changeExportPassword(oldPassword: oldPassword, newPassword: newPassword)
+        isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+    }
+
+    // MARK: - App lifecycle & hard lock
+
+    /// Manual lock triggered from the gallery. Uses the same safe cleanup path as
+    /// backgrounding and device locking (stops work, clears temporaries, resets calculator).
+    func lockVaultNow() {
+        hardLock()
+    }
+
+    @objc private func handleWillResignActive() {
+        isCovered = true
+        PrivacyShield.shared.show()
+
+        // Our own just-in-time TCC prompts and photo-deletion confirmation make the app
+        // resign active. Keep the session alive for those short system sheets; the privacy
+        // overlay above still hides all app content. Backgrounding / locking always hard-locks.
+        if SystemUIGuard.shared.isActive {
+            return
+        }
+        hardLock()
+    }
+
+    @objc private func handleDidEnterBackground() {
+        isCovered = true
+        PrivacyShield.shared.show()
+        hardLock()
+    }
+
+    @objc private func handleProtectedDataUnavailable() {
+        isCovered = true
+        PrivacyShield.shared.show()
+        hardLock()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        PrivacyShield.shared.hide()
+        isCovered = false
+    }
+
+    /// Immediately hides the vault/camera behind the calculator, stops and saves any
+    /// recording, destroys the camera session, cancels imports/exports and locks the vault.
+    /// The vault master key is dropped only after camera saves/imports have drained, so a
+    /// recording in progress is safely encrypted rather than lost.
+    private func hardLock() {
+        SystemUIGuard.shared.cancelAll()
+        UIApplication.shared.isIdleTimerDisabled = false
+        volumeMonitor.deactivate()
+
+        importTask?.cancel()
+        importTask = nil
+        alert = nil
+        shareRequest = nil
+        categoryFocusRequest = nil
+        importProgress = nil
+        exportProgress = nil
+        exporter.cancelAndCleanup()
+
+        vaultEpoch = UUID()
+        let lockEpoch = vaultEpoch
+        let cameraBusy = (screen == .camera) || cameraService.isBusy
+        isStoppingCamera = false
+        screen = .calculator
+        calculatorResetID = UUID()
+
+        guard cameraBusy else {
+            finishHardLockCleanup()
+            return
+        }
+
+        // Give the app a little extra execution time while the recording finishes writing
+        // and is imported. If the device is locked, Data Protection may block the import;
+        // the raw files stay under `.work/camera` and are recovered on the next unlock.
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "VaultCameraDrain")
+        cameraService.stopAndTeardown(reason: .hardLock) { [weak self] in
+            DispatchQueue.main.async {
+                if backgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                }
+                guard let self = self, self.vaultEpoch == lockEpoch else { return }
+                self.finishHardLockCleanup()
+            }
+        }
+    }
+
+    private func finishHardLockCleanup() {
+        repository.lock()
+        SecureFileStore.removeContents(of: paths.viewerTempDirectory)
+        SecureFileStore.removeContents(of: paths.stagingDirectory)
+        exporter.cancelAndCleanup()
+        exporter.cleanupIdleTempDirectories()
+        repository.cleanupTransientDirectories()
+    }
+
+    // MARK: - Camera
+
+    func enterCamera() {
+        guard screen == .vault, !isStoppingCamera else { return }
+        guard !cameraService.isBusy else {
+            alert = AppAlert(title: "相机正在保存", message: "请稍候片刻再进入隐蔽相机。")
+            return
+        }
+
+        alert = nil
+        shareRequest = nil
+        screen = .camera
+        isStoppingCamera = false
+        UIApplication.shared.isIdleTimerDisabled = true
+        volumeMonitor.activate { [weak self] in
+            guard let self = self, self.screen == .camera, !self.isStoppingCamera else { return }
+            self.cameraService.capturePhoto()
+        }
+
+        cameraService.start(
+            configuration: settings.cameraConfiguration,
+            selectedLenses: settings.selectedLenses
+        ) { [weak self] result in
+            guard let self = self else { return }
+            guard self.screen == .camera, !self.isStoppingCamera else {
+                if self.screen != .camera, self.cameraService.isBusy {
+                    self.cameraService.stopAndTeardown(reason: .userExit)
+                }
+                return
+            }
+            if case .failure(let error) = result {
+                if case .cancelled = error { return }
+                self.handleCameraError(error)
+            }
+        }
+    }
+
+    /// User-initiated exit (swipe right or two-finger double tap). Recording is stopped and
+    /// saved; the screen stays black until finished files are encrypted into the vault, then
+    /// returns to the gallery. An 8-second fallback prevents ever being stuck on black.
+    func exitCamera() {
+        guard screen == .camera, !isStoppingCamera else { return }
+        isStoppingCamera = true
+        volumeMonitor.deactivate()
+        let epoch = vaultEpoch
+
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self = self, self.screen == .camera, self.isStoppingCamera else { return }
+            UIApplication.shared.isIdleTimerDisabled = false
+            self.isStoppingCamera = false
+            self.screen = .vault
+            self.alert = AppAlert(
+                title: "相机仍在后台保存",
+                message: "退出处理耗时较长，已先返回图库。未完成的拍摄文件会保留在受保护目录，并在下次解锁时自动恢复。"
+            )
+        }
+        cameraService.stopAndTeardown(reason: .userExit) { [weak self] in
+            fallback.cancel()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.isStoppingCamera = false
+                guard self.screen == .camera, self.vaultEpoch == epoch else { return }
+                self.screen = .vault
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: fallback)
+    }
+
+    private func handleCameraError(_ error: CameraError) {
+        guard screen == .camera, !isStoppingCamera else { return }
+        if case .cancelled = error { return }
+        let message = error.errorDescription ?? "相机发生错误，请重试。"
+        isStoppingCamera = true
+        volumeMonitor.deactivate()
+        let epoch = vaultEpoch
+
+        cameraService.stopAndTeardown(reason: .userExit) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard self.screen == .camera, self.vaultEpoch == epoch else { return }
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.isStoppingCamera = false
+                self.screen = .vault
+                self.alert = AppAlert(title: "隐蔽相机", message: message)
+            }
+        }
+    }
+
+    private func deliverCameraMedia(_ pending: PendingCameraMedia, completion: @escaping (Bool) -> Void) {
+        let lensTag = pending.lens?.shortTag
+        let originalName = pending.fileURL.lastPathComponent
+        repository.importFileAsync(
+            sourceURL: pending.fileURL,
+            originalName: originalName,
+            mediaKind: pending.mediaType,
+            source: .camera,
+            folderID: nil,
+            lensTag: lensTag,
+            recordedAt: pending.recordedAt
+        ) { result in
+            switch result {
+            case .success:
+                completion(true)
+            case .failure:
+                // CameraService leaves the raw file in `.work/camera` on failure so it can be
+                // recovered after the next unlock (e.g. Data Protection blocked the write).
+                completion(false)
+            }
+        }
+    }
+
+    // MARK: - Export
+
+    func startExport(plan: ExportPlan, format: ArchiveFormat, password: String) {
+        guard screen == .vault, exportProgress == nil, shareRequest == nil else { return }
+        let epoch = vaultEpoch
+        exportCancelled = false
+        exportProgress = ExportProgressInfo(fraction: 0.0, message: "正在准备加密导出…")
+
+        exporter.export(
+            plan: plan,
+            format: format,
+            password: password,
+            decryptItem: { [weak self] item, destinationURL in
+                guard let self = self else {
+                    throw VaultRepositoryError.locked
+                }
+                try self.repository.decryptItem(item, to: destinationURL)
+            },
+            progress: { [weak self] fraction, message in
+                guard let self = self, self.vaultEpoch == epoch, self.exportProgress != nil else { return }
+                self.exportProgress = ExportProgressInfo(fraction: fraction, message: message)
+            },
+            completion: { [weak self] result in
+                guard let self = self else {
+                    if case .success(let request) = result {
+                        ArchiveExporter.cleanupOrphanedSession(at: request.sessionDirectory)
+                    }
+                    return
+                }
+                guard self.vaultEpoch == epoch else {
+                    if case .success(let request) = result {
+                        self.exporter.cleanup(share: request)
+                    }
+                    return
+                }
+                if self.exportCancelled {
+                    self.exportCancelled = false
+                    self.exportProgress = nil
+                    if case .success(let request) = result {
+                        self.exporter.cleanup(share: request)
+                    }
+                    return
+                }
+                self.exportProgress = nil
+                switch result {
+                case .success(let request):
+                    self.shareRequest = request
+                case .failure(let error):
+                    if let exportError = error as? ArchiveExportError, exportError.isCancellation {
+                        return
+                    }
+                    self.alert = AppAlert(
+                        title: "导出失败",
+                        message: (error as? ArchiveExportError)?.errorDescription ?? error.localizedDescription
+                    )
+                }
+            }
+        )
+    }
+
+    /// Cancels an in-flight export. The exporter aborts 7z immediately, ZIP stops at its
+    /// next cancellation check, and all temporary decrypted files are erased.
+    func cancelExport() {
+        guard exportProgress != nil else { return }
+        exportCancelled = true
+        exportProgress = nil
+        exporter.cancelAndCleanup()
+    }
+
+    /// Called both by the share sheet completion handler and when the sheet disappears.
+    /// Idempotent: removes the whole export session (archive included) and clears the request.
+    func finishShare(_ request: ExportShareRequest) {
+        exporter.cleanup(share: request)
+        if shareRequest?.id == request.id {
+            shareRequest = nil
+        }
+    }
+
+    // MARK: - Photo library import
+
+    func startPhotoImport(results: [PHPickerResult]) {
+        guard screen == .vault, importTask == nil, !results.isEmpty else { return }
+        let epoch = vaultEpoch
+        importProgress = ImportProgressInfo(fraction: 0.0, message: "准备导入相册项目…")
+
+        importTask = Task { [weak self] in
+            guard let self = self else { return }
+            let summary = await PhotoLibraryImportService.importResults(
+                results,
+                repository: self.repository
+            ) { [weak self] fraction, message in
+                guard let self = self, self.vaultEpoch == epoch, self.importProgress != nil else { return }
+                self.importProgress = ImportProgressInfo(fraction: fraction, message: message)
+            }
+            await MainActor.run { [weak self] in
+                guard let self = self, self.vaultEpoch == epoch else { return }
+                self.importTask = nil
+                self.importProgress = nil
+                self.finishPhotoImport(summary)
+            }
+        }
+    }
+
+    private func finishPhotoImport(_ summary: PhotoImportSummary) {
+        let importedCount = summary.importedItems.count
+        guard importedCount > 0 else {
+            let message = summary.failedCount > 0
+                ? "没有项目成功导入（\(summary.failedCount) 个读取或加密失败），原文件未被改动。"
+                : "没有可导入的项目，原文件未被改动。"
+            alert = AppAlert(title: "导入失败", message: message)
+            return
+        }
+
+        if let first = summary.importedItems.first {
+            categoryFocusRequest = CategoryFocusRequest(category: first.category)
+        }
+
+        var message = "已成功加密导入 \(importedCount) 个项目，可在图库对应分类中查看。"
+        if summary.failedCount > 0 {
+            message += "\n另有 \(summary.failedCount) 个项目未能导入，其原文件未被改动。"
+        }
+
+        if summary.assetIdentifiers.isEmpty {
+            message += "\n未获得可删除的相册标识，原文件仍保留在系统相册中。"
+            alert = AppAlert(title: "导入完成", message: message)
+            return
+        }
+
+        let identifiers = summary.assetIdentifiers
+        message += "\n\n是否删除系统相册中的原文件？删除时系统会再次请求确认，删除后无法恢复；已导入的加密副本不受影响。"
+        alert = AppAlert(
+            title: "导入完成",
+            message: message,
+            primaryTitle: "删除原文件",
+            primaryAction: { [weak self] in
+                self?.deletePhotoLibraryAssets(identifiers: identifiers)
+            },
+            secondaryTitle: "保留原文件",
+            isDestructive: true
+        )
+    }
+
+    private func deletePhotoLibraryAssets(identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        let epoch = vaultEpoch
+        // Covers both the read/write authorization prompt and the system's second
+        // confirmation sheet for deletion; either one makes the app resign active.
+        let token = SystemUIGuard.shared.begin()
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    SystemUIGuard.shared.end(token)
+                    return
+                }
+                guard status == .authorized || status == .limited else {
+                    SystemUIGuard.shared.end(token)
+                    guard self.vaultEpoch == epoch else { return }
+                    self.alert = AppAlert(
+                        title: "无法删除原文件",
+                        message: "未获得相册读写权限，系统相册中的原文件仍保留。已导入的加密副本不受影响。"
+                    )
+                    return
+                }
+                self.performPhotoDeletion(identifiers: identifiers, guardToken: token, epoch: epoch)
+            }
+        }
+    }
+
+    private func performPhotoDeletion(identifiers: [String], guardToken: UUID, epoch: UUID) {
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        guard assets.count > 0 else {
+            SystemUIGuard.shared.end(guardToken)
+            if vaultEpoch == epoch {
+                alert = AppAlert(title: "未找到原文件", message: "这些项目可能已从系统相册中删除。已导入的加密副本不受影响。")
+            }
+            return
+        }
+
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(assets as NSFastEnumeration)
+        }, completionHandler: { [weak self] success, error in
+            DispatchQueue.main.async {
+                SystemUIGuard.shared.end(guardToken)
+                guard let self = self, self.vaultEpoch == epoch else { return }
+                let count = assets.count
+                if success {
+                    self.alert = AppAlert(
+                        title: "已删除原文件",
+                        message: "已从系统相册删除 \(count) 个原文件，加密图库中的副本保持不变。"
+                    )
+                } else if let error = error {
+                    let nsError = error as NSError
+                    if nsError.domain == "PHPhotosErrorDomain" && nsError.code == 3072 {
+                        self.alert = AppAlert(
+                            title: "已取消删除",
+                            message: "系统相册中的原文件未被删除，加密图库中的副本不受影响。"
+                        )
+                    } else {
+                        self.alert = AppAlert(
+                            title: "无法删除原文件",
+                            message: "系统未能删除相册原文件：\(error.localizedDescription)\n加密图库中的副本不受影响，你可以稍后在系统相册中手动删除。"
+                        )
+                    }
+                } else {
+                    self.alert = AppAlert(
+                        title: "已取消删除",
+                        message: "系统相册中的原文件未被删除，加密图库中的副本不受影响。"
+                    )
+                }
+            }
+        })
+    }
+
+    // MARK: - Document import
+
+    func startDocumentImport(urls: [URL]) {
+        guard screen == .vault, importTask == nil, !urls.isEmpty else { return }
+        let epoch = vaultEpoch
+        let stagingRoot = paths.stagingDirectory
+        importProgress = ImportProgressInfo(fraction: 0.0, message: "准备导入文件…")
+
+        importTask = Task { [weak self] in
+            guard let self = self else { return }
+            var importedItems: [VaultItem] = []
+            var originalURLs: [URL] = []
+            var failedCount = 0
+            let total = urls.count
+
+            for (index, url) in urls.enumerated() {
+                if Task.isCancelled { break }
+                let base = Double(index) / Double(total)
+                let step = 1.0 / Double(total)
+                self.postDocumentImportProgress(epoch: epoch, fraction: base + step * 0.1, message: "正在读取第 \(index + 1)/\(total) 个文件…")
+
+                let prepared: DocumentImportService.PreparedImport
+                do {
+                    prepared = try DocumentImportService.prepare(url: url, stagingRoot: stagingRoot)
+                } catch {
+                    failedCount += 1
+                    self.postDocumentImportProgress(epoch: epoch, fraction: base + step, message: "第 \(index + 1)/\(total) 个文件读取失败，已跳过。")
+                    continue
+                }
+                defer { DocumentImportService.cleanupStaging(for: prepared) }
+
+                if Task.isCancelled { break }
+                self.postDocumentImportProgress(epoch: epoch, fraction: base + step * 0.5, message: "正在加密保存“\(prepared.displayName)”…")
+                do {
+                    let item: VaultItem = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<VaultItem, Error>) in
+                        self.repository.importFileAsync(
+                            sourceURL: prepared.stagedURL,
+                            originalName: prepared.displayName,
+                            mediaKind: prepared.kind,
+                            source: .fileImport,
+                            folderID: nil,
+                            lensTag: nil,
+                            recordedAt: Date()
+                        ) { result in
+                            continuation.resume(with: result)
+                        }
+                    }
+                    importedItems.append(item)
+                    originalURLs.append(prepared.originalURL)
+                } catch {
+                    failedCount += 1
+                }
+                self.postDocumentImportProgress(epoch: epoch, fraction: base + step, message: "已处理 \(index + 1)/\(total) 个文件")
+            }
+
+            let finalItems = importedItems
+            let finalOriginalURLs = originalURLs
+            let finalFailedCount = failedCount
+            await MainActor.run { [weak self] in
+                guard let self = self, self.vaultEpoch == epoch else { return }
+                self.importTask = nil
+                self.importProgress = nil
+                self.finishDocumentImport(importedItems: finalItems, originalURLs: finalOriginalURLs, failedCount: finalFailedCount)
+            }
+        }
+    }
+
+    private func postDocumentImportProgress(epoch: UUID, fraction: Double?, message: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.vaultEpoch == epoch, self.importProgress != nil else { return }
+            self.importProgress = ImportProgressInfo(fraction: fraction, message: message)
+        }
+    }
+
+    private func finishDocumentImport(importedItems: [VaultItem], originalURLs: [URL], failedCount: Int) {
+        guard !importedItems.isEmpty else {
+            let message = failedCount > 0
+                ? "没有文件成功导入（\(failedCount) 个读取或加密失败），原文件未被改动。"
+                : "没有可导入的文件，原文件未被改动。"
+            alert = AppAlert(title: "导入失败", message: message)
+            return
+        }
+
+        if let first = importedItems.first {
+            categoryFocusRequest = CategoryFocusRequest(category: first.category)
+        }
+
+        var message = "已成功加密导入 \(importedItems.count) 个文件，并已按扩展名归入对应分类。"
+        if failedCount > 0 {
+            message += "\n另有 \(failedCount) 个文件未能导入，其原文件未被改动。"
+        }
+
+        guard !originalURLs.isEmpty else {
+            alert = AppAlert(title: "导入完成", message: message)
+            return
+        }
+
+        message += "\n\n是否尝试删除这些文件的原文件？仅当来源允许时才能自动删除；iCloud 云盘或只读位置可能因系统权限限制而失败。"
+        alert = AppAlert(
+            title: "导入完成",
+            message: message,
+            primaryTitle: "尝试删除原文件",
+            primaryAction: { [weak self] in
+                self?.attemptDeleteOriginalDocuments(originalURLs)
+            },
+            secondaryTitle: "保留原文件",
+            isDestructive: true
+        )
+    }
+
+    private func attemptDeleteOriginalDocuments(_ urls: [URL]) {
+        let epoch = vaultEpoch
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let fm = FileManager.default
+            var deletedCount = 0
+            var failedCount = 0
+
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                do {
+                    if fm.fileExists(atPath: url.path) {
+                        try fm.removeItem(at: url)
+                    }
+                    deletedCount += 1
+                } catch {
+                    failedCount += 1
+                }
+            }
+
+            let deleted = deletedCount
+            let failed = failedCount
+            await MainActor.run { [weak self] in
+                guard let self = self, self.vaultEpoch == epoch else { return }
+                if failed == 0 {
+                    self.alert = AppAlert(
+                        title: "已删除原文件",
+                        message: "已尝试删除 \(deleted) 个原文件。加密图库中的副本不受影响。"
+                    )
+                } else {
+                    let title = deleted > 0 ? "部分原文件未删除" : "无法删除原文件"
+                    var parts: [String] = []
+                    if deleted > 0 {
+                        parts.append("已删除 \(deleted) 个原文件。")
+                    }
+                    parts.append("受系统权限限制无法自动删除该来源的原文件，请前往文件 App 手动删除。")
+                    self.alert = AppAlert(title: title, message: parts.joined(separator: "\n\n"))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Share cleanup helper for the deallocated/epoch-mismatch path
+
+extension ArchiveExporter {
+    /// Removes an export session directory if it lives under the exporter's temp root.
+    /// Used only when the owning `AppModel` is already gone.
+    static func cleanupOrphanedSession(at directory: URL) {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        let root = support.appendingPathComponent(".VaultData", isDirectory: true)
+            .appendingPathComponent("tmp", isDirectory: true)
+            .appendingPathComponent("export", isDirectory: true)
+        guard VaultPaths.isInside(directory, directory: root) else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
+}

@@ -1,0 +1,1276 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Encrypted gallery home: three categories, custom folders, grid/list, sorting,
+/// multi-selection export, imports, and swipe-left entry into the discreet camera.
+struct VaultHomeView: View {
+    @EnvironmentObject private var appModel: AppModel
+    @EnvironmentObject private var repository: VaultRepository
+
+    @State private var currentCategory: VaultCategory = .video
+    @State private var openedFolderID: UUID?
+    @State private var isSelecting = false
+    @State private var selectedItemIDs: Set<UUID> = []
+    @State private var selectedFolderIDs: Set<UUID> = []
+
+    @AppStorage("vault.displayMode.v1") private var displayModeRaw: String = VaultDisplayMode.grid.rawValue
+    @AppStorage("vault.sortOrder.v1") private var sortOrderRaw: String = VaultSortOrder.newestFirst.rawValue
+
+    @State private var activeSheet: VaultSheet?
+    @State private var pendingExportStart: ExportStartRequest?
+    @State private var showFileImporter = false
+    @State private var viewerItem: VaultItem?
+
+    // MARK: - Body
+
+    var body: some View {
+        ZStack {
+            AppTheme.background
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                headerBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        if appModel.isDefaultGalleryPassword {
+                            DefaultPasswordBanner {
+                                activeSheet = .settings
+                            }
+                        }
+
+                        if openedFolder == nil {
+                            rootContent
+                        } else {
+                            folderContent
+                        }
+
+                        hintFooter
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 24)
+                }
+                .simultaneousGesture(gallerySwipeGesture)
+
+                bottomArea
+            }
+        }
+        .fullScreenCover(item: $viewerItem) { item in
+            SecureMediaViewer(item: item)
+                .environmentObject(appModel)
+        }
+        .sheet(item: $activeSheet, onDismiss: {
+            handleActiveSheetDismissed()
+        }) { sheet in
+            sheetContent(sheet)
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            handleFileImportResult(result)
+        }
+        .onChange(of: appModel.categoryFocusRequest) { request in
+            guard let request = request else { return }
+            currentCategory = request.category
+            openedFolderID = nil
+            endSelection()
+        }
+        .onChange(of: repository.folders) { folders in
+            if let id = openedFolderID, !folders.contains(where: { $0.id == id }) {
+                openedFolderID = nil
+            }
+            let valid = Set(folders.map { $0.id })
+            if !selectedFolderIDs.isSubset(of: valid) {
+                selectedFolderIDs.formIntersection(valid)
+            }
+        }
+        .onChange(of: repository.items) { items in
+            let valid = Set(items.map { $0.id })
+            if !selectedItemIDs.isSubset(of: valid) {
+                selectedItemIDs.formIntersection(valid)
+            }
+        }
+    }
+
+    // MARK: - Derived data
+
+    private var displayMode: VaultDisplayMode {
+        VaultDisplayMode(rawValue: displayModeRaw) ?? .grid
+    }
+
+    private var sortOrder: VaultSortOrder {
+        VaultSortOrder(rawValue: sortOrderRaw) ?? .newestFirst
+    }
+
+    private var openedFolder: VaultFolder? {
+        guard let id = openedFolderID else { return nil }
+        return repository.folders.first { $0.id == id }
+    }
+
+    private var categoryFolders: [VaultFolder] {
+        let custom = repository.folders.filter { $0.category == currentCategory && !$0.isDefault }
+        return sortFolders(custom)
+    }
+
+    private var defaultFolder: VaultFolder? {
+        repository.defaultFolder(for: currentCategory)
+    }
+
+    private var rootLooseItems: [VaultItem] {
+        guard let defaultID = defaultFolder?.id else { return [] }
+        return sortItems(repository.items.filter { $0.category == currentCategory && $0.folderID == defaultID })
+    }
+
+    private var folderItems: [VaultItem] {
+        guard let folder = openedFolder else { return [] }
+        return sortItems(repository.items.filter { $0.category == currentCategory && $0.folderID == folder.id })
+    }
+
+    private var visibleItems: [VaultItem] {
+        openedFolder == nil ? rootLooseItems : folderItems
+    }
+
+    private var visibleFoldersForSelection: [VaultFolder] {
+        openedFolder == nil ? categoryFolders : []
+    }
+
+    private var totalInCategory: Int {
+        repository.items.reduce(0) { $0 + ($1.category == currentCategory ? 1 : 0) }
+    }
+
+    private var headerTitle: String {
+        openedFolder?.name ?? currentCategory.title
+    }
+
+    private var headerSubtitle: String {
+        if let folder = openedFolder {
+            return "\(currentCategory.title) · \(folderItems.count) 个项目"
+        }
+        return "\(currentCategory.englishTitle) · 加密图库 · \(totalInCategory) 项"
+    }
+
+    private var hintFooter: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: openedFolder == nil ? "hand.draw.fill" : "lock.shield.fill")
+                .font(.system(size: 12))
+                .foregroundColor(AppTheme.tertiaryLabel)
+                .padding(.top, 1)
+            Text(
+                openedFolder == nil
+                    ? "在此页面向左滑动可进入纯黑隐蔽相机：点击屏幕或按音量下键拍照，长按录像、松手停止，右滑或双指双击退出。"
+                    : "所有文件均以 AES-GCM 加密保存在应用沙盒的受保护目录中。"
+            )
+            .font(.system(size: 11))
+            .foregroundColor(AppTheme.tertiaryLabel)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 2)
+        .padding(.horizontal, 2)
+    }
+
+    // MARK: - Header
+
+    private var headerBar: some View {
+        HStack(spacing: 6) {
+            if openedFolder != nil {
+                Button {
+                    openedFolderID = nil
+                    endSelection()
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .bold))
+                        Text("图库")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundColor(AppTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .background(AppTheme.accent.opacity(0.13))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回图库")
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(headerTitle)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(AppTheme.label)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(headerSubtitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(AppTheme.secondaryLabel)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if isSelecting {
+                Button(allVisibleSelected ? "取消全选" : "全选") {
+                    selectAllVisible()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(AppTheme.accent)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(AppTheme.accent.opacity(0.13))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+                .disabled(visibleItems.isEmpty && visibleFoldersForSelection.isEmpty)
+
+                Button("完成") {
+                    endSelection()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(AppTheme.accent)
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+            } else {
+                headerIconButton(
+                    systemName: displayMode == .grid ? "list.bullet" : "square.grid.2x2",
+                    label: displayMode == .grid ? "切换为列表" : "切换为网格"
+                ) {
+                    displayModeRaw = (displayMode == .grid ? VaultDisplayMode.list : VaultDisplayMode.grid).rawValue
+                }
+
+                sortMenu
+
+                Button {
+                    beginSelection()
+                } label: {
+                    Text("选择")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(AppTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.accent.opacity(0.13))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(visibleItems.isEmpty && visibleFoldersForSelection.isEmpty)
+            }
+        }
+    }
+
+    private func headerIconButton(systemName: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(AppTheme.label)
+                .frame(width: 34, height: 34)
+                .background(AppTheme.card)
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker(
+                "排序方式",
+                selection: Binding(
+                    get: { sortOrder },
+                    set: { sortOrderRaw = $0.rawValue }
+                )
+            ) {
+                ForEach(VaultSortOrder.allCases) { order in
+                    Label(order.title, systemImage: order.systemImage).tag(order)
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(AppTheme.label)
+                .frame(width: 34, height: 34)
+                .background(AppTheme.card)
+                .clipShape(Circle())
+        }
+        .accessibilityLabel("排序方式")
+    }
+
+    private var quickActionsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                QuickActionChip(title: "新建文件夹", systemImage: "folder.badge.plus") {
+                    activeSheet = .folderEditor(.create(category: currentCategory))
+                }
+                QuickActionChip(title: "相册导入", systemImage: "photo.on.rectangle") {
+                    activeSheet = .photoPicker
+                }
+                QuickActionChip(title: "文件导入", systemImage: "doc.badge.plus") {
+                    showFileImporter = true
+                }
+                QuickActionChip(title: "设置", systemImage: "gearshape.fill", tint: AppTheme.secondaryLabel) {
+                    activeSheet = .settings
+                }
+                QuickActionChip(title: "锁定", systemImage: "lock.fill", tint: AppTheme.orange) {
+                    appModel.lockVaultNow()
+                }
+            }
+            .padding(.vertical, 2)
+            .padding(.horizontal, 1)
+        }
+    }
+
+    // MARK: - Root & folder content
+
+    @ViewBuilder
+    private var rootContent: some View {
+        if !isSelecting {
+            quickActionsRow
+        }
+
+        if !categoryFolders.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                VaultSectionHeader(title: "文件夹", count: categoryFolders.count)
+                foldersView(categoryFolders)
+            }
+        }
+
+        if categoryFolders.isEmpty, rootLooseItems.isEmpty {
+            VaultEmptyStateView(
+                category: currentCategory,
+                isInsideFolder: false,
+                onImportPhotos: { activeSheet = .photoPicker },
+                onImportFiles: { showFileImporter = true },
+                onCreateFolder: { activeSheet = .folderEditor(.create(category: currentCategory)) }
+            )
+            .cardStyle(padding: 0)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                VaultSectionHeader(
+                    title: "默认文件夹",
+                    count: rootLooseItems.count,
+                    trailingText: rootLooseItems.isEmpty ? nil : "散落文件"
+                )
+                if rootLooseItems.isEmpty {
+                    Text("默认文件夹中暂无散落文件。拍摄的照片和视频会直接加密保存在这里。")
+                        .font(.system(size: 12))
+                        .foregroundColor(AppTheme.tertiaryLabel)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 4)
+                } else {
+                    itemsView(rootLooseItems)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var folderContent: some View {
+        if !isSelecting {
+            quickActionsRow
+        }
+
+        if folderItems.isEmpty {
+            VaultEmptyStateView(
+                category: currentCategory,
+                isInsideFolder: true,
+                onImportPhotos: { activeSheet = .photoPicker },
+                onImportFiles: { showFileImporter = true },
+                onCreateFolder: {}
+            )
+            .cardStyle(padding: 0)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                VaultSectionHeader(
+                    title: "文件",
+                    count: folderItems.count,
+                    trailingText: displayMode == .grid ? "网格" : "列表"
+                )
+                itemsView(folderItems)
+            }
+        }
+    }
+
+    // MARK: - Items
+
+    @ViewBuilder
+    private func itemsView(_ items: [VaultItem]) -> some View {
+        if displayMode == .grid {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 100), spacing: 10, alignment: .top)],
+                alignment: .leading,
+                spacing: 14
+            ) {
+                ForEach(items) { item in
+                    gridItemCell(item)
+                }
+            }
+            .padding(.horizontal, 1)
+        } else {
+            LazyVStack(spacing: 8) {
+                ForEach(items) { item in
+                    listItemRow(item)
+                }
+            }
+        }
+    }
+
+    private func gridItemCell(_ item: VaultItem) -> some View {
+        let selected = selectedItemIDs.contains(item.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay(
+                        VaultThumbnailView(item: item, repository: repository, cornerRadius: 14)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(alignment: .bottomLeading) {
+                        MediaKindBadge(item: item)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(
+                                isSelecting && selected ? AppTheme.accent : Color.white.opacity(0.07),
+                                lineWidth: isSelecting && selected ? 2.5 : 0.8
+                            )
+                    )
+                if isSelecting {
+                    SelectionCircle(isSelected: selected)
+                        .padding(7)
+                }
+            }
+            Text(item.originalName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(AppTheme.label)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text("\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.shortDate(item.createdAt))")
+                .font(.system(size: 10))
+                .foregroundColor(AppTheme.secondaryLabel)
+                .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            handleItemTap(item)
+        }
+        .contextMenuIf(!isSelecting) {
+            itemMenu(item)
+        }
+    }
+
+    private func listItemRow(_ item: VaultItem) -> some View {
+        let selected = selectedItemIDs.contains(item.id)
+        return HStack(spacing: 6) {
+            HStack(spacing: 12) {
+                VaultThumbnailView(item: item, repository: repository, cornerRadius: 10)
+                    .frame(width: 52, height: 52)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.originalName)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(AppTheme.label)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Text(listSubtitle(for: item))
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                handleItemTap(item)
+            }
+
+            if isSelecting {
+                SelectionCircle(isSelected: selected)
+                    .padding(.trailing, 4)
+            } else {
+                Menu {
+                    itemMenu(item)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .frame(width: 30, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多操作")
+            }
+        }
+        .padding(.vertical, 9)
+        .padding(.leading, 10)
+        .padding(.trailing, 8)
+        .background(AppTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isSelecting && selected ? AppTheme.accent : Color.clear, lineWidth: 2)
+        )
+        .contextMenuIf(!isSelecting) {
+            itemMenu(item)
+        }
+    }
+
+    private func listSubtitle(for item: VaultItem) -> String {
+        var parts: [String] = [VaultFormat.fileSize(item.fileSize)]
+        switch item.source {
+        case .camera:
+            parts.append("隐蔽相机")
+        case .photoLibrary:
+            parts.append("相册导入")
+        case .fileImport:
+            parts.append("文件导入")
+        }
+        if let lensTag = item.lensTag, !lensTag.isEmpty {
+            parts.append(lensTag)
+        }
+        parts.append(VaultFormat.shortDate(item.createdAt))
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func itemMenu(_ item: VaultItem) -> some View {
+        Button {
+            openItem(item)
+        } label: {
+            Label(item.mediaKind == .document ? "快速查看" : "打开", systemImage: "eye")
+        }
+        Button {
+            activeSheet = .move(
+                MoveItemRequest(
+                    itemIDs: [item.id],
+                    category: item.category,
+                    currentFolderID: item.folderID
+                )
+            )
+        } label: {
+            Label("移动到文件夹…", systemImage: "folder")
+        }
+        Button(role: .destructive) {
+            confirmDeleteItems(Set([item.id]))
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
+    }
+
+    // MARK: - Folders
+
+    @ViewBuilder
+    private func foldersView(_ folders: [VaultFolder]) -> some View {
+        if displayMode == .grid {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 150), spacing: 10, alignment: .top)],
+                alignment: .leading,
+                spacing: 12
+            ) {
+                ForEach(folders) { folder in
+                    folderGridCard(folder)
+                }
+            }
+        } else {
+            LazyVStack(spacing: 8) {
+                ForEach(folders) { folder in
+                    folderListRow(folder)
+                }
+            }
+        }
+    }
+
+    private func folderGridCard(_ folder: VaultFolder) -> some View {
+        let selected = selectedFolderIDs.contains(folder.id)
+        return ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundColor(AppTheme.orange)
+                    Spacer(minLength: 0)
+                    Color.clear
+                        .frame(width: 28, height: 28)
+                }
+                Spacer(minLength: 4)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(folder.name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(AppTheme.label)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("\(repository.itemCount(inFolder: folder.id)) 个项目 · \(VaultFormat.shortDate(folder.createdAt))")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .lineLimit(1)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
+            .background(AppTheme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .onTapGesture {
+                handleFolderTap(folder)
+            }
+
+            if isSelecting {
+                SelectionCircle(isSelected: selected)
+                    .padding(9)
+            } else {
+                Menu {
+                    folderMenu(folder)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .frame(width: 28, height: 28)
+                        .background(AppTheme.elevated)
+                        .clipShape(Circle())
+                }
+                .padding(8)
+                .accessibilityLabel("文件夹操作")
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(isSelecting && selected ? AppTheme.accent : Color.clear, lineWidth: 2.5)
+                .allowsHitTesting(false)
+        )
+        .contextMenuIf(!isSelecting) {
+            folderMenu(folder)
+        }
+    }
+
+    private func folderListRow(_ folder: VaultFolder) -> some View {
+        let selected = selectedFolderIDs.contains(folder.id)
+        return HStack(spacing: 6) {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(AppTheme.orange)
+                    .frame(width: 42, height: 42)
+                    .background(AppTheme.orange.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(folder.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(AppTheme.label)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("\(repository.itemCount(inFolder: folder.id)) 个项目 · \(VaultFormat.shortDate(folder.createdAt))")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                handleFolderTap(folder)
+            }
+
+            if isSelecting {
+                SelectionCircle(isSelected: selected)
+                    .padding(.trailing, 4)
+            } else {
+                Menu {
+                    folderMenu(folder)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .frame(width: 30, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("文件夹操作")
+            }
+        }
+        .padding(.vertical, 9)
+        .padding(.leading, 10)
+        .padding(.trailing, 8)
+        .background(AppTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isSelecting && selected ? AppTheme.accent : Color.clear, lineWidth: 2)
+        )
+        .contextMenuIf(!isSelecting) {
+            folderMenu(folder)
+        }
+    }
+
+    @ViewBuilder
+    private func folderMenu(_ folder: VaultFolder) -> some View {
+        Button {
+            openedFolderID = folder.id
+            endSelection()
+        } label: {
+            Label("打开文件夹", systemImage: "folder")
+        }
+        Button {
+            activeSheet = .folderEditor(.rename(folder: folder))
+        } label: {
+            Label("重命名", systemImage: "pencil")
+        }
+        Button(role: .destructive) {
+            confirmDeleteFolder(folder)
+        } label: {
+            Label("删除文件夹", systemImage: "trash")
+        }
+    }
+
+    // MARK: - Bottom bars
+
+    private var bottomArea: some View {
+        VStack(spacing: 0) {
+            if isSelecting {
+                selectionActionBar
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+            bottomTabBar
+        }
+        .background(
+            AppTheme.background
+                .ignoresSafeArea(edges: .bottom)
+        )
+        .overlay(
+            Rectangle()
+                .fill(AppTheme.separator.opacity(0.35))
+                .frame(height: 0.5),
+            alignment: .top
+        )
+    }
+
+    private var bottomTabBar: some View {
+        HStack(spacing: 6) {
+            ForEach(VaultCategory.allCases) { category in
+                let selected = category == currentCategory
+                Button {
+                    switchCategory(category)
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: category.systemImage)
+                            .font(.system(size: 18, weight: .semibold))
+                        Text(category.title)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(category.englishTitle)
+                            .font(.system(size: 9, weight: .medium))
+                    }
+                    .foregroundColor(selected ? AppTheme.accent : AppTheme.secondaryLabel)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(selected ? AppTheme.accent.opacity(0.10) : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(category.title) (\(category.englishTitle))")
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+    }
+
+    private var selectionActionBar: some View {
+        HStack(spacing: 7) {
+            Text(selectionSummary)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(AppTheme.secondaryLabel)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.leading, 4)
+            Spacer(minLength: 2)
+            selectionActionButton(
+                title: "移动",
+                systemImage: "folder",
+                enabled: !selectedItemIDs.isEmpty
+            ) {
+                beginMoveSelectedItems()
+            }
+            selectionActionButton(
+                title: "导出",
+                systemImage: "lock.doc",
+                enabled: hasSelection,
+                emphasized: true
+            ) {
+                beginExportSelected()
+            }
+            selectionActionButton(
+                title: "删除",
+                systemImage: "trash",
+                enabled: hasSelection,
+                destructive: true
+            ) {
+                confirmDeleteSelection()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(AppTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(AppTheme.separator.opacity(0.4), lineWidth: 0.5)
+        )
+    }
+
+    private func selectionActionButton(
+        title: String,
+        systemImage: String,
+        enabled: Bool,
+        emphasized: Bool = false,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let foreground: Color
+        if !enabled {
+            foreground = AppTheme.tertiaryLabel
+        } else if emphasized {
+            foreground = .white
+        } else if destructive {
+            foreground = AppTheme.danger
+        } else {
+            foreground = AppTheme.label
+        }
+        let background: Color
+        if emphasized, enabled {
+            background = AppTheme.accent
+        } else if destructive {
+            background = AppTheme.danger.opacity(0.15)
+        } else {
+            background = AppTheme.elevated
+        }
+
+        return Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundColor(foreground)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(background)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1.0 : 0.55)
+    }
+
+    // MARK: - Selection state
+
+    private var hasSelection: Bool {
+        !selectedItemIDs.isEmpty || !selectedFolderIDs.isEmpty
+    }
+
+    private var selectionSummary: String {
+        if selectedFolderIDs.isEmpty {
+            return "已选 \(selectedItemIDs.count) 个文件"
+        }
+        if selectedItemIDs.isEmpty {
+            return "已选 \(selectedFolderIDs.count) 个文件夹"
+        }
+        return "已选 \(selectedItemIDs.count) 文件、\(selectedFolderIDs.count) 文件夹"
+    }
+
+    private var allVisibleSelected: Bool {
+        let visibleItemSet = Set(visibleItems.map { $0.id })
+        let visibleFolderSet = Set(visibleFoldersForSelection.map { $0.id })
+        guard !(visibleItemSet.isEmpty && visibleFolderSet.isEmpty) else { return false }
+        return selectedItemIDs == visibleItemSet && selectedFolderIDs == visibleFolderSet
+    }
+
+    private func beginSelection() {
+        isSelecting = true
+        selectedItemIDs.removeAll()
+        selectedFolderIDs.removeAll()
+    }
+
+    private func endSelection() {
+        isSelecting = false
+        selectedItemIDs.removeAll()
+        selectedFolderIDs.removeAll()
+    }
+
+    private func selectAllVisible() {
+        let visibleItemSet = Set(visibleItems.map { $0.id })
+        let visibleFolderSet = Set(visibleFoldersForSelection.map { $0.id })
+        if selectedItemIDs == visibleItemSet && selectedFolderIDs == visibleFolderSet {
+            selectedItemIDs.removeAll()
+            selectedFolderIDs.removeAll()
+        } else {
+            selectedItemIDs = visibleItemSet
+            selectedFolderIDs = visibleFolderSet
+        }
+    }
+
+    private func toggleItemSelection(_ item: VaultItem) {
+        if selectedItemIDs.contains(item.id) {
+            selectedItemIDs.remove(item.id)
+        } else {
+            selectedItemIDs.insert(item.id)
+        }
+    }
+
+    private func toggleFolderSelection(_ folder: VaultFolder) {
+        if selectedFolderIDs.contains(folder.id) {
+            selectedFolderIDs.remove(folder.id)
+        } else {
+            selectedFolderIDs.insert(folder.id)
+        }
+    }
+
+    // MARK: - Navigation & item actions
+
+    private func switchCategory(_ category: VaultCategory) {
+        if category == currentCategory {
+            if openedFolderID != nil {
+                openedFolderID = nil
+                endSelection()
+            }
+            return
+        }
+        currentCategory = category
+        openedFolderID = nil
+        endSelection()
+    }
+
+    private func handleItemTap(_ item: VaultItem) {
+        if isSelecting {
+            toggleItemSelection(item)
+        } else {
+            openItem(item)
+        }
+    }
+
+    private func openItem(_ item: VaultItem) {
+        if item.mediaKind == .document {
+            activeSheet = .quickLook(item)
+        } else {
+            viewerItem = item
+        }
+    }
+
+    private func handleFolderTap(_ folder: VaultFolder) {
+        if isSelecting {
+            toggleFolderSelection(folder)
+        } else {
+            openedFolderID = folder.id
+        }
+    }
+
+    private func sortItems(_ items: [VaultItem]) -> [VaultItem] {
+        switch sortOrder {
+        case .newestFirst:
+            return items.sorted { $0.createdAt > $1.createdAt }
+        case .oldestFirst:
+            return items.sorted { $0.createdAt < $1.createdAt }
+        case .nameAscending:
+            return items.sorted { $0.originalName.localizedStandardCompare($1.originalName) == .orderedAscending }
+        case .nameDescending:
+            return items.sorted { $0.originalName.localizedStandardCompare($1.originalName) == .orderedDescending }
+        case .largestFirst:
+            return items.sorted { $0.fileSize > $1.fileSize }
+        }
+    }
+
+    private func sortFolders(_ folders: [VaultFolder]) -> [VaultFolder] {
+        switch sortOrder {
+        case .nameAscending:
+            return folders.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .nameDescending:
+            return folders.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
+        case .oldestFirst:
+            return folders.sorted { $0.createdAt < $1.createdAt }
+        case .newestFirst, .largestFirst:
+            return folders.sorted { $0.createdAt > $1.createdAt }
+        }
+    }
+
+    // MARK: - Swipe left to camera
+
+    private var gallerySwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 30, coordinateSpace: .local)
+            .onEnded { value in
+                handleGalleryDrag(value)
+            }
+    }
+
+    private func handleGalleryDrag(_ value: DragGesture.Value) {
+        // Only the category root of the gallery opens the camera.
+        guard openedFolder == nil else { return }
+        guard !isSelecting, activeSheet == nil, viewerItem == nil else { return }
+        guard appModel.importProgress == nil,
+              appModel.exportProgress == nil,
+              appModel.shareRequest == nil,
+              appModel.alert == nil else { return }
+        guard !appModel.isStoppingCamera else { return }
+
+        let dx = value.translation.width
+        let dy = value.translation.height
+        guard dx <= -80, abs(dx) > abs(dy) * 1.6 else { return }
+        appModel.enterCamera()
+    }
+
+    // MARK: - Imports
+
+    private func handleFileImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            // The vault's own encrypted blob extensions are never valid import sources.
+            let filtered = urls.filter { url in
+                let ext = url.pathExtension.lowercased()
+                return !["vlt", "vltthumb"].contains(ext) && !url.lastPathComponent.isEmpty
+            }
+            if filtered.isEmpty {
+                appModel.alert = AppAlert(
+                    title: "无法导入",
+                    message: "没有可导入的文件。图库自身的加密数据文件（.vlt / .vltthumb）不能作为导入来源。"
+                )
+            } else {
+                appModel.startDocumentImport(urls: filtered)
+            }
+        case .failure(let error):
+            let nsError = error as NSError
+            if nsError.code == NSUserCancelledError { return }
+            appModel.alert = AppAlert(
+                title: "无法读取所选文件",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    // MARK: - Move / export / delete
+
+    private func beginMoveSelectedItems() {
+        let ids = Array(selectedItemIDs)
+        guard !ids.isEmpty else { return }
+        let items = repository.items.filter { ids.contains($0.id) }
+        guard items.count == ids.count, let first = items.first else {
+            appModel.alert = AppAlert(title: "无法移动", message: "部分所选文件已不存在，请重新选择。")
+            return
+        }
+        guard items.allSatisfy({ $0.category == currentCategory }) else {
+            appModel.alert = AppAlert(title: "无法移动", message: "选中的文件不属于当前分类，请重新选择。")
+            return
+        }
+        activeSheet = .move(
+            MoveItemRequest(
+                itemIDs: ids,
+                category: currentCategory,
+                currentFolderID: items.count == 1 ? first.folderID : nil
+            )
+        )
+    }
+
+    private func beginExportSelected() {
+        let plan = ExportPlanner.makePlan(
+            category: currentCategory,
+            items: repository.items,
+            folders: repository.folders,
+            selectedItemIDs: selectedItemIDs,
+            selectedFolderIDs: selectedFolderIDs
+        )
+        guard !plan.isEmpty else {
+            appModel.alert = AppAlert(title: "无法导出", message: "请先选择要导出的文件或文件夹。")
+            return
+        }
+        activeSheet = .export(PendingExport(plan: plan))
+    }
+
+    private func confirmDeleteSelection() {
+        let itemIDs = selectedItemIDs
+        let rawFolderIDs = selectedFolderIDs
+        guard !itemIDs.isEmpty || !rawFolderIDs.isEmpty else { return }
+
+        let affectedFolders = repository.folders.filter { rawFolderIDs.contains($0.id) && !$0.isDefault }
+        let affectedFolderIDs = Set(affectedFolders.map { $0.id })
+        let nestedCount = repository.items.filter { affectedFolderIDs.contains($0.folderID) }.count
+        let singleCount = repository.items.filter { itemIDs.contains($0.id) && !affectedFolderIDs.contains($0.folderID) }.count
+
+        var parts: [String] = []
+        if !affectedFolders.isEmpty {
+            parts.append("\(affectedFolders.count) 个文件夹（含其中 \(nestedCount) 个文件）")
+        }
+        if singleCount > 0 {
+            parts.append("\(singleCount) 个文件")
+        }
+        let detail = parts.isEmpty ? "所选内容" : parts.joined(separator: "和")
+
+        let model = appModel
+        let repo = repository
+        appModel.alert = AppAlert(
+            title: "确认删除",
+            message: "将永久删除 \(detail)。删除后无法恢复。",
+            primaryTitle: "删除",
+            primaryAction: { [weak model] in
+                guard let model = model else { return }
+                endSelection()
+                if let id = openedFolderID, affectedFolderIDs.contains(id) {
+                    openedFolderID = nil
+                }
+                if !itemIDs.isEmpty {
+                    repo.deleteItems(ids: itemIDs) { result in
+                        if case .failure(let error) = result {
+                            model.alert = AppAlert(
+                                title: "删除失败",
+                                message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                            )
+                        }
+                    }
+                }
+                for folderID in affectedFolderIDs {
+                    repo.deleteFolder(id: folderID) { result in
+                        if case .failure(let error) = result {
+                            model.alert = AppAlert(
+                                title: "删除失败",
+                                message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                            )
+                        }
+                    }
+                }
+            },
+            secondaryTitle: "取消",
+            isDestructive: true
+        )
+    }
+
+    private func confirmDeleteFolder(_ folder: VaultFolder) {
+        guard !folder.isDefault else { return }
+        let count = repository.itemCount(inFolder: folder.id)
+        let message = count > 0
+            ? "将永久删除文件夹「\(folder.name)」及其中的 \(count) 个文件。删除后无法恢复。"
+            : "将永久删除空文件夹「\(folder.name)」。"
+        let model = appModel
+        let repo = repository
+        appModel.alert = AppAlert(
+            title: "删除文件夹",
+            message: message,
+            primaryTitle: "删除",
+            primaryAction: {
+                repo.deleteFolder(id: folder.id) { result in
+                    switch result {
+                    case .success:
+                        if openedFolderID == folder.id {
+                            openedFolderID = nil
+                            endSelection()
+                        }
+                    case .failure(let error):
+                        model.alert = AppAlert(
+                            title: "删除失败",
+                            message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                        )
+                    }
+                }
+            },
+            secondaryTitle: "取消",
+            isDestructive: true
+        )
+    }
+
+    private func confirmDeleteItems(_ ids: Set<UUID>) {
+        let count = repository.items.filter { ids.contains($0.id) }.count
+        guard count > 0 else { return }
+        let model = appModel
+        let repo = repository
+        appModel.alert = AppAlert(
+            title: "删除文件",
+            message: "将永久删除 \(count) 个文件。删除后无法恢复。",
+            primaryTitle: "删除",
+            primaryAction: {
+                repo.deleteItems(ids: ids) { result in
+                    if case .failure(let error) = result {
+                        model.alert = AppAlert(
+                            title: "删除失败",
+                            message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                        )
+                    }
+                }
+                selectedItemIDs.subtract(ids)
+            },
+            secondaryTitle: "取消",
+            isDestructive: true
+        )
+    }
+
+    // MARK: - Sheets
+
+    /// Starts a confirmed export only after the export sheet has fully dismissed, then
+    /// lets the root view present the system share sheet without a presentation race.
+    private func handleActiveSheetDismissed() {
+        guard let start = pendingExportStart else { return }
+        pendingExportStart = nil
+        DispatchQueue.main.async {
+            appModel.startExport(plan: start.plan, format: start.format, password: start.password)
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ sheet: VaultSheet) -> some View {
+        switch sheet {
+        case .settings:
+            SettingsView()
+                .environmentObject(appModel)
+                .environmentObject(appModel.settings)
+                .environmentObject(repository)
+        case .photoPicker:
+            PhotoPickerView { results in
+                appModel.startPhotoImport(results: results)
+            }
+            .ignoresSafeArea()
+        case .folderEditor(let mode):
+            FolderEditorView(mode: mode, repository: repository)
+        case .move(let request):
+            MoveItemSheet(request: request, repository: repository)
+        case .export(let pending):
+            ExportSheetView(pending: pending, onConfirm: { format, password in
+                endSelection()
+                pendingExportStart = ExportStartRequest(
+                    plan: pending.plan,
+                    format: format,
+                    password: password
+                )
+            })
+            .environmentObject(appModel)
+        case .quickLook(let item):
+            QuickLookSheet(item: item)
+                .environmentObject(appModel)
+        }
+    }
+}
+
+// MARK: - Sheet routing
+
+private enum VaultSheet: Identifiable {
+    case settings
+    case photoPicker
+    case folderEditor(FolderEditorView.Mode)
+    case move(MoveItemRequest)
+    case export(PendingExport)
+    case quickLook(VaultItem)
+
+    var id: String {
+        switch self {
+        case .settings:
+            return "settings"
+        case .photoPicker:
+            return "photoPicker"
+        case .folderEditor(let mode):
+            return "folderEditor-\(mode.id)"
+        case .move(let request):
+            return "move-\(request.id.uuidString)"
+        case .export(let pending):
+            return "export-\(pending.id.uuidString)"
+        case .quickLook(let item):
+            return "quickLook-\(item.id.uuidString)"
+        }
+    }
+}

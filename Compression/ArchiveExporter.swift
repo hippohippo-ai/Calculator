@@ -1,0 +1,345 @@
+import Foundation
+
+typealias ExportItemDecryptor = (VaultItem, URL) throws -> Void
+
+enum ArchiveExportError: LocalizedError {
+    case emptyPlan
+    case cancelled
+    case busy
+    case packagingFailed(String)
+    case filesystem(String)
+
+    var isCancellation: Bool {
+        if case .cancelled = self { return true }
+        return false
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyPlan:
+            return "所选内容为空，无法导出。"
+        case .cancelled:
+            return "导出已取消。"
+        case .busy:
+            return "已有导出任务正在进行，请稍候。"
+        case .packagingFailed(let detail):
+            return "加密打包失败：\(detail)"
+        case .filesystem(let detail):
+            return detail
+        }
+    }
+}
+
+/// Throttles high-frequency progress callbacks from the archiving libraries.
+private final class ArchiveProgressRelay {
+    private let lock = NSLock()
+    private var lastFraction = -1.0
+    private let base: Double
+    private let span: Double
+    private let report: (Double) -> Void
+
+    init(base: Double, span: Double, report: @escaping (Double) -> Void) {
+        self.base = base
+        self.span = span
+        self.report = report
+    }
+
+    func update(_ raw: Double) {
+        let clamped = min(max(raw, 0.0), 1.0)
+        lock.lock()
+        let shouldReport = clamped >= 1.0 || lastFraction < 0 || (clamped - lastFraction) >= 0.01
+        if shouldReport {
+            lastFraction = clamped
+        }
+        lock.unlock()
+        if shouldReport {
+            report(base + span * clamped)
+        }
+    }
+}
+
+/// Runs exports on its own serial queue:
+/// 1. creates a protected session directory under `.VaultData/tmp/export/<UUID>/`,
+/// 2. decrypts selected vault items into a protected `staging/` tree,
+/// 3. creates the encrypted `.zip` or `.7z` archive,
+/// 4. deletes plaintext staging immediately,
+/// 5. hands the archive URL + owning session directory to the caller for sharing.
+/// `cleanup(share:)` (or `cancelAndCleanup()` on lock) erases the whole session directory.
+final class ArchiveExporter {
+    private let baseTemp: URL
+    private let workerQueue = DispatchQueue(label: "com.discreetvault.export", qos: .userInitiated)
+    private let stateLock = NSLock()
+
+    private var isExporting = false
+    private var cancelRequested = false
+    private var activeSessionID = UUID()
+    private var activeSessionDirectory: URL?
+    private var abortCurrent: (() -> Void)?
+
+    init(exportTempDirectory: URL) {
+        self.baseTemp = exportTempDirectory
+    }
+
+    /// Thread-safe to call from any queue. `progress` and `completion` are delivered on main.
+    func export(
+        plan: ExportPlan,
+        format: ArchiveFormat,
+        password: String,
+        decryptItem: @escaping ExportItemDecryptor,
+        progress: @escaping (Double, String) -> Void,
+        completion: @escaping (Result<ExportShareRequest, Error>) -> Void
+    ) {
+        guard PasswordPolicy.isValidExportPassword(password) else {
+            DispatchQueue.main.async {
+                completion(.failure(ArchiveExportError.packagingFailed("导出密码无效。")))
+            }
+            return
+        }
+        guard !plan.isEmpty else {
+            DispatchQueue.main.async {
+                completion(.failure(ArchiveExportError.emptyPlan))
+            }
+            return
+        }
+        do {
+            try SecureFileStore.createDirectory(at: baseTemp)
+        } catch {
+            DispatchQueue.main.async {
+                completion(.failure(ArchiveExportError.filesystem("无法准备导出临时目录：\(error.localizedDescription)")))
+            }
+            return
+        }
+
+        let sessionID = UUID()
+        let sessionDir = baseTemp.appendingPathComponent(sessionID.uuidString, isDirectory: true)
+        stateLock.lock()
+        if isExporting {
+            stateLock.unlock()
+            DispatchQueue.main.async {
+                completion(.failure(ArchiveExportError.busy))
+            }
+            return
+        }
+        isExporting = true
+        cancelRequested = false
+        activeSessionID = sessionID
+        activeSessionDirectory = sessionDir
+        abortCurrent = nil
+        stateLock.unlock()
+
+        let stagingDir = sessionDir.appendingPathComponent("staging", isDirectory: true)
+        let archiveURL = sessionDir.appendingPathComponent("Vault_\(ExportPlanner.archiveTimestamp()).\(format.fileExtension)")
+
+        workerQueue.async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            let result: Result<ExportShareRequest, Error>
+
+            do {
+                try SecureFileStore.createDirectory(at: sessionDir)
+                try SecureFileStore.createDirectory(at: stagingDir)
+
+                for relativeDirectory in plan.emptyDirectories {
+                    guard let directoryURL = Self.stagingURL(for: relativeDirectory, under: stagingDir) else {
+                        throw ArchiveExportError.filesystem("导出目录路径无效。")
+                    }
+                    try SecureFileStore.createDirectory(at: directoryURL)
+                }
+
+                let totalFiles = plan.files.count
+                for (index, entry) in plan.files.enumerated() {
+                    if self.isCancelled(sessionID: sessionID) {
+                        throw ArchiveExportError.cancelled
+                    }
+                    guard let fileURL = Self.stagingURL(for: entry.archivePath, under: stagingDir) else {
+                        throw ArchiveExportError.filesystem("导出文件路径无效。")
+                    }
+                    try SecureFileStore.createDirectory(at: fileURL.deletingLastPathComponent())
+                    do {
+                        try decryptItem(entry.item, fileURL)
+                    } catch {
+                        if self.isCancelled(sessionID: sessionID) {
+                            throw ArchiveExportError.cancelled
+                        }
+                        throw ArchiveExportError.filesystem("解密“\(entry.item.originalName)”失败：\(error.localizedDescription)")
+                    }
+                    let fraction = totalFiles > 0
+                        ? 0.03 + 0.32 * Double(index + 1) / Double(totalFiles)
+                        : 0.35
+                    self.report(progress, fraction: fraction, message: "正在解密文件 \(index + 1)/\(totalFiles)…")
+                }
+
+                if self.isCancelled(sessionID: sessionID) {
+                    throw ArchiveExportError.cancelled
+                }
+                self.report(
+                    progress,
+                    fraction: 0.36,
+                    message: format == .zip ? "正在创建 AES-256 加密 ZIP…" : "正在创建 LZMA2 加密 7z…"
+                )
+                let relay = ArchiveProgressRelay(base: 0.36, span: 0.61) { value in
+                    let message = format == .zip ? "正在写入加密 ZIP…" : "正在压缩并加密 7z…"
+                    self.report(progress, fraction: value, message: message)
+                }
+
+                switch format {
+                case .zip:
+                    try ZipArchiveWriter.write(
+                        stagingDirectory: stagingDir,
+                        archiveURL: archiveURL,
+                        password: password,
+                        progress: { relay.update($0) }
+                    )
+                case .sevenZip:
+                    let control = SevenZipWriteControl()
+                    self.setAbortHandler(sessionID: sessionID) { control.abort() }
+                    try SevenZipArchiveWriter.write(
+                        stagingDirectory: stagingDir,
+                        archiveURL: archiveURL,
+                        password: password,
+                        control: control,
+                        progress: { relay.update($0) }
+                    )
+                }
+
+                if self.isCancelled(sessionID: sessionID) {
+                    throw ArchiveExportError.cancelled
+                }
+                guard fm.fileExists(atPath: archiveURL.path) else {
+                    throw ArchiveExportError.packagingFailed("压缩包创建失败。")
+                }
+                try? fm.removeItem(at: stagingDir)
+                try SecureFileStore.setCompleteProtection(at: archiveURL)
+
+                self.clearActive(sessionID: sessionID)
+                self.report(progress, fraction: 1.0, message: "加密打包完成")
+                let request = ExportShareRequest(url: archiveURL, sessionDirectory: sessionDir, format: format)
+                result = .success(request)
+            } catch {
+                try? fm.removeItem(at: stagingDir)
+                let wasCancelled = self.isCancelled(sessionID: sessionID)
+                    || (error as? ArchiveExportError)?.isCancellation == true
+                self.clearActive(sessionID: sessionID)
+                try? fm.removeItem(at: sessionDir)
+                if wasCancelled {
+                    result = .failure(ArchiveExportError.cancelled)
+                } else if let exportError = error as? ArchiveExportError {
+                    result = .failure(exportError)
+                } else {
+                    result = .failure(ArchiveExportError.packagingFailed(error.localizedDescription))
+                }
+            }
+
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    /// Aborts an in-flight export (7z is aborted immediately; ZIP stops at the next check)
+    /// and erases any idle temporary export data. Plaintext staging is always protected by
+    /// `.complete` file protection and is removed as soon as the worker unwinds.
+    func cancelAndCleanup() {
+        stateLock.lock()
+        cancelRequested = true
+        let abort = abortCurrent
+        let exporting = isExporting
+        let sessionDir = activeSessionDirectory
+        if !exporting {
+            activeSessionDirectory = nil
+            abortCurrent = nil
+            cancelRequested = false
+            activeSessionID = UUID()
+        }
+        stateLock.unlock()
+
+        abort?()
+        if !exporting {
+            let base = baseTemp
+            workerQueue.async {
+                if let sessionDir = sessionDir, VaultPaths.isInside(sessionDir, directory: base) {
+                    try? FileManager.default.removeItem(at: sessionDir)
+                }
+                SecureFileStore.removeContents(of: base)
+            }
+        }
+    }
+
+    /// Deletes an export session (archive + staging) after the share sheet is dismissed.
+    func cleanup(share: ExportShareRequest) {
+        let sessionDir = share.sessionDirectory
+        guard VaultPaths.isInside(sessionDir, directory: baseTemp) else { return }
+        workerQueue.async {
+            try? FileManager.default.removeItem(at: sessionDir)
+        }
+    }
+
+    /// Best-effort cleanup of leftover idle sessions (called on lock/unlock).
+    func cleanupIdleTempDirectories() {
+        stateLock.lock()
+        let exporting = isExporting
+        stateLock.unlock()
+        guard !exporting else { return }
+        let base = baseTemp
+        workerQueue.async {
+            SecureFileStore.removeContents(of: base)
+        }
+    }
+
+    // MARK: - Private
+
+    private func isCancelled(sessionID: UUID) -> Bool {
+        stateLock.lock()
+        let value = isExporting && activeSessionID == sessionID && cancelRequested
+        stateLock.unlock()
+        return value
+    }
+
+    private func setAbortHandler(sessionID: UUID, handler: @escaping () -> Void) {
+        stateLock.lock()
+        var shouldAbortImmediately = false
+        if activeSessionID == sessionID {
+            abortCurrent = handler
+            shouldAbortImmediately = cancelRequested
+        }
+        stateLock.unlock()
+        if shouldAbortImmediately {
+            handler()
+        }
+    }
+
+    private func clearActive(sessionID: UUID) {
+        stateLock.lock()
+        if activeSessionID == sessionID {
+            isExporting = false
+            activeSessionDirectory = nil
+            abortCurrent = nil
+            cancelRequested = false
+            activeSessionID = UUID()
+        }
+        stateLock.unlock()
+    }
+
+    private func report(_ progress: @escaping (Double, String) -> Void, fraction: Double, message: String) {
+        let clamped = min(max(fraction, 0.0), 1.0)
+        DispatchQueue.main.async {
+            progress(clamped, message)
+        }
+    }
+
+    private static func stagingURL(for relativePath: String, under stagingDirectory: URL) -> URL? {
+        guard !relativePath.isEmpty, !relativePath.hasPrefix("/") else { return nil }
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !components.isEmpty else { return nil }
+        var url = stagingDirectory
+        for component in components {
+            if component.isEmpty || component == "." || component == ".." {
+                return nil
+            }
+            url.appendPathComponent(component, isDirectory: false)
+        }
+        let rootPrefix = stagingDirectory.standardizedFileURL.path + "/"
+        guard url.standardizedFileURL.path.hasPrefix(rootPrefix) else { return nil }
+        return url
+    }
+}

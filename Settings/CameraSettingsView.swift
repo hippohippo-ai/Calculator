@@ -1,0 +1,349 @@
+import SwiftUI
+
+/// Camera and media settings: lens selection with hardware multi-cam compatibility,
+/// video resolution/codec, photo format/quality and blind-operation feedback toggles.
+struct CameraSettingsView: View {
+    @EnvironmentObject private var appModel: AppModel
+    @EnvironmentObject private var settings: SettingsStore
+
+    private var hardware: CameraHardwareService { appModel.hardware }
+    private var availableLenses: [CameraLens] { hardware.availableLenses }
+    private var selectedLenses: [CameraLens] { settings.selectedLenses }
+    private var isDualSelected: Bool { selectedLenses.count >= 2 }
+    private var singleSelectedLens: CameraLens? { selectedLenses.count == 1 ? selectedLenses.first : nil }
+
+    var body: some View {
+        Form {
+            lensSection
+            videoSection
+            photoSection
+            behaviorSection
+            notesSection
+        }
+        .navigationTitle("隐蔽相机与画质")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Lenses
+
+    private var lensSection: some View {
+        Section {
+            if availableLenses.isEmpty {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "camera.badge.ellipsis")
+                        .foregroundColor(AppTheme.warning)
+                        .padding(.top, 1)
+                    Text("当前设备没有检测到可用相机镜头（模拟器不支持相机采集）。请使用真机查看可用镜头。")
+                        .font(.system(size: 12))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            ForEach(CameraLens.allCases) { lens in
+                let state = lensState(for: lens)
+                Button {
+                    toggleLens(lens)
+                } label: {
+                    lensRow(lens, state: state)
+                }
+                .buttonStyle(.plain)
+                .disabled(!state.canToggle)
+            }
+        } header: {
+            Text("镜头选择（最多同时 2 个）")
+        } footer: {
+            Text(lensSectionFooter)
+        }
+    }
+
+    private enum LensRowState {
+        case selected(canDeselect: Bool)
+        case selectable
+        case incompatible(conflictsWith: CameraLens)
+        case limitReached
+        case unsupported(reason: String)
+
+        var isSelected: Bool {
+            if case .selected = self { return true }
+            return false
+        }
+
+        var canToggle: Bool {
+            switch self {
+            case .selected(let canDeselect):
+                return canDeselect
+            case .selectable:
+                return true
+            case .incompatible, .limitReached, .unsupported:
+                return false
+            }
+        }
+
+        var annotation: String? {
+            switch self {
+            case .selected(let canDeselect):
+                return canDeselect ? nil : "至少保留 1 个镜头"
+            case .selectable:
+                return nil
+            case .incompatible(let other):
+                return "与「\(other.displayName)」硬件不兼容"
+            case .limitReached:
+                return "已达 2 个镜头上限"
+            case .unsupported(let reason):
+                return reason
+            }
+        }
+
+        var showsWarning: Bool {
+            switch self {
+            case .incompatible, .unsupported:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private func lensState(for lens: CameraLens) -> LensRowState {
+        guard availableLenses.contains(lens) else {
+            return .unsupported(reason: "本机不可用")
+        }
+        if selectedLenses.contains(lens) {
+            return .selected(canDeselect: selectedLenses.count > 1)
+        }
+        if let single = singleSelectedLens {
+            if hardware.isCompatible(single, lens) {
+                return .selectable
+            }
+            return .incompatible(conflictsWith: single)
+        }
+        if selectedLenses.count >= 2 {
+            return .limitReached
+        }
+        return .selectable
+    }
+
+    private func lensRow(_ lens: CameraLens, state: LensRowState) -> some View {
+        let enabled = state.isSelected || state.canToggle
+        let iconColor: Color = state.isSelected
+            ? AppTheme.accent
+            : (enabled ? AppTheme.label : AppTheme.tertiaryLabel)
+        return HStack(spacing: 12) {
+            Image(systemName: lens.systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(iconColor)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(lens.displayName)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(enabled ? AppTheme.label : AppTheme.tertiaryLabel)
+                if let annotation = state.annotation {
+                    Text(annotation)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(state.showsWarning ? AppTheme.warning : AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 6)
+            Image(systemName: state.isSelected ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 20))
+                .foregroundColor(state.isSelected ? AppTheme.accent : AppTheme.tertiaryLabel)
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .opacity(enabled ? 1.0 : 0.55)
+    }
+
+    private func toggleLens(_ lens: CameraLens) {
+        guard availableLenses.contains(lens) else { return }
+        var current = selectedLenses
+        if let index = current.firstIndex(of: lens) {
+            guard current.count > 1 else { return }
+            current.remove(at: index)
+        } else {
+            guard current.count < 2 else { return }
+            if let first = current.first, !hardware.isCompatible(first, lens) { return }
+            current.append(lens)
+        }
+        settings.selectedLenses = CameraLens.allCases.filter { current.contains($0) }
+    }
+
+    private var lensSectionFooter: String {
+        if availableLenses.isEmpty {
+            return "当前设备没有可用相机，进入隐蔽相机时会提示无法使用。镜头兼容性通过 AVCaptureDevice.DiscoverySession 的 supportedMultiCamDeviceSets 动态查询。"
+        }
+
+        var lines: [String] = []
+        if selectedLenses.isEmpty {
+            lines.append("当前未选择镜头；进入相机时会自动回退到第一个可用镜头。")
+        } else {
+            let names = selectedLenses.map { $0.displayName }.joined(separator: " + ")
+            if selectedLenses.count == 2 {
+                lines.append("当前：\(names) · 双摄并发（AVCaptureMultiCamSession）。两路镜头各自生成独立文件，文件名带 _BackWide、_BackUltraWide、_BackTelephoto、_Front 等镜头标识。")
+            } else {
+                lines.append("当前：\(names) · 标准单摄会话（AVCaptureSession）。")
+            }
+        }
+
+        if !hardware.isMultiCamHardwareSupported {
+            lines.append("本机不支持多摄会话（AVCaptureMultiCamSession），只能使用单个镜头；其余镜头已置灰并标注不兼容。")
+        } else if singleSelectedLens != nil {
+            lines.append("已勾选 1 个镜头：硬件不兼容的其他镜头已置灰并标注。再勾选 1 个兼容镜头后将使用多摄会话，最多同时选择 2 个镜头。")
+        } else {
+            lines.append("已选满 2 个镜头：取消其中一个后，才能改选其他镜头。切换镜头将在下次进入隐蔽相机时生效。")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Video
+
+    private var videoSection: some View {
+        Section {
+            Picker("视频分辨率", selection: $settings.videoResolution) {
+                ForEach(VideoResolution.allCases) { resolution in
+                    Text(resolution.title).tag(resolution)
+                }
+            }
+
+            Picker("视频编码", selection: $settings.videoCodec) {
+                ForEach(VideoCodec.allCases) { codec in
+                    Text(codec.title).tag(codec)
+                }
+            }
+        } header: {
+            Text("视频设置")
+        } footer: {
+            Text(videoFooter)
+        }
+    }
+
+    private var videoFooter: String {
+        if isDualSelected {
+            return "双摄兼容性提示：双路并发时上限为 1080p 30fps。选择 4K 会自动降为 1080p；系统会按“1080p binned → 1080p → 720p binned → 720p”依次尝试，并在每次提交后校验 hardwareCost ≤ 1.0 与 systemPressureCost，超出硬件负载时自动回退，避免总线带宽溢出导致黑屏或闪退。"
+        }
+        return "单摄模式按所选分辨率以 30fps 录制；若设备没有对应的 16:9 格式，会自动选择最接近的可用格式。双摄并发时会自动限制到 1080p 30fps 并在必要时使用 binned 格式。"
+    }
+
+    // MARK: - Photo
+
+    private var photoSection: some View {
+        Section {
+            Picker("照片格式", selection: $settings.photoFormat) {
+                ForEach(PhotoFormat.allCases) { format in
+                    Text(format.title).tag(format)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("照片画质")
+                        .font(.system(size: 15))
+                    Spacer()
+                    Text("\(Int((settings.photoQuality * 100).rounded()))%")
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                }
+                Slider(value: $settings.photoQuality, in: 0.4...1.0, step: 0.02)
+                    .tint(AppTheme.accent)
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("照片设置")
+        } footer: {
+            Text("照片直接由视频流帧编码为 \(settings.photoFormat.title)，不使用系统快门，全程物理静音且无闪光灯。画质越高，文件越大。")
+        }
+    }
+
+    // MARK: - Behavior
+
+    private var behaviorSection: some View {
+        Section {
+            Toggle(isOn: $settings.recordAudio) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("录像时同时录音")
+                    Text("默认关闭。仅在开启后首次录像时才会请求麦克风权限；双摄时若音频无法加入会自动回退为无声录像。")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(AppTheme.accent)
+
+            Toggle(isOn: $settings.hapticsEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("微弱震动反馈")
+                    Text("拍照轻震 1 下；开始录像震 2 下；停止录像震 1 下。")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(AppTheme.accent)
+
+            Toggle(isOn: $settings.indicatorEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("极暗像素指示点")
+                    Text("黑屏右下角显示 2×2 pt 极暗微光点：拍照微闪一下，录像时暗红缓慢呼吸闪烁，便于暗处确认状态。")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(AppTheme.accent)
+        } header: {
+            Text("盲操辅助反馈")
+        } footer: {
+            Text("黑屏期间保持屏幕常亮（禁用自动锁屏），退出黑屏或锁屏时恢复。默认绝对静音，强制关闭闪光灯与手电筒。")
+        }
+    }
+
+    // MARK: - Notes
+
+    private var notesSection: some View {
+        Section {
+            noteRow(
+                icon: "speaker.slash.fill",
+                title: "物理级静音拍照",
+                detail: "统一从 AVCaptureVideoDataOutput 取帧并编码为 HEIC / JPEG，不使用 AVCapturePhotoOutput，避免系统快门声并兼容双摄并发。"
+            )
+            noteRow(
+                icon: "bolt.slash.fill",
+                title: "无闪光灯 / 手电筒",
+                detail: "拍照与录像都不会点亮闪光灯或手电筒，也不会写入系统相册；成果直接加密存入图库默认文件夹。"
+            )
+            noteRow(
+                icon: "rectangle.stack.fill",
+                title: "双摄独立文件",
+                detail: "双摄同时拍照或录像时，每路镜头各生成一份独立文件并带镜头标识；两路视频分别由独立的 AVAssetWriter 写入。"
+            )
+            noteRow(
+                icon: "hand.tap.fill",
+                title: "音量下键盲拍",
+                detail: "相机运行时通过离屏 MPVolumeView 与音量 KVO 监听音量下键并防抖；若媒体音量为 0 会静默微调至 0.06 解决“音量键死锁”，每次拍照后自动复位，退出黑屏时恢复原音量。"
+            )
+        } header: {
+            Text("工作方式")
+        }
+    }
+
+    private func noteRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(AppTheme.accent)
+                .frame(width: 24)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(AppTheme.label)
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundColor(AppTheme.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}

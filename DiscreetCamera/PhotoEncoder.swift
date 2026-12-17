@@ -1,0 +1,68 @@
+import Foundation
+import AVFoundation
+import CoreImage
+import UIKit
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Converts a single video frame into a HEIC or JPEG file.
+///
+/// `AVCapturePhotoOutput` is intentionally never used: frames come from
+/// `AVCaptureVideoDataOutput` → `CVPixelBuffer` → `CIImage` → `CGImage` → image destination,
+/// which is completely silent on every regional iPhone model.
+enum PhotoEncoder {
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
+
+    static func writePhoto(
+        from pixelBuffer: CVPixelBuffer,
+        format: PhotoFormat,
+        quality: Double,
+        to destinationURL: URL,
+        completion: @escaping (Result<URL, CameraError>) -> Void
+    ) {
+        let clampedQuality = min(max(quality, 0.4), 1.0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result: Result<URL, CameraError>
+            do {
+                try SecureFileStore.createDirectory(at: destinationURL.deletingLastPathComponent())
+                // The video connection is configured for portrait orientation, so the
+                // pixel buffer is already physically rotated upright. Do not rotate again.
+                let image = CIImage(cvPixelBuffer: pixelBuffer)
+                let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                guard let cgImage = sharedContext.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: colorSpace) else {
+                    throw CameraError.photoFailed
+                }
+                try encode(cgImage: cgImage, format: format, quality: clampedQuality, to: destinationURL)
+                try SecureFileStore.setCompleteProtection(at: destinationURL)
+                result = .success(destinationURL)
+            } catch let error as CameraError {
+                try? FileManager.default.removeItem(at: destinationURL)
+                result = .failure(error)
+            } catch {
+                try? FileManager.default.removeItem(at: destinationURL)
+                result = .failure(.writeFailed(error.localizedDescription))
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    private static func encode(cgImage: CGImage, format: PhotoFormat, quality: Double, to url: URL) throws {
+        let uti: CFString
+        switch format {
+        case .heic: uti = UTType.heic.identifier as CFString
+        case .jpeg: uti = UTType.jpeg.identifier as CFString
+        }
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else {
+            throw CameraError.writeFailed("无法创建图片输出文件。")
+        }
+        let properties: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw CameraError.writeFailed("图片编码失败。")
+        }
+    }
+}

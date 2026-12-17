@@ -1,0 +1,55 @@
+import UIKit
+
+/// Full-screen black window placed above everything the app draws. It is shown
+/// synchronously on `willResignActive`, `didEnterBackground` and
+/// `protectedDataWillBecomeUnavailable`, and hides again when the app becomes active.
+///
+/// Using a separate `UIWindow` at `.alert + 1` guarantees that the app switcher snapshot
+/// never captures the vault or the camera screen, even if the current view is mid-transition.
+final class PrivacyShield {
+    static let shared = PrivacyShield()
+
+    private var overlayWindow: UIWindow?
+
+    private init() {}
+
+    func show() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.show() }
+            return
+        }
+        if let overlayWindow = overlayWindow {
+            overlayWindow.isHidden = false
+            return
+        }
+        guard let scene = Self.candidateScene() else { return }
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = UIWindow.Level.alert + 1
+        window.backgroundColor = .black
+        window.isOpaque = true
+        let controller = UIViewController()
+        controller.view.backgroundColor = .black
+        window.rootViewController = controller
+        overlayWindow = window
+        window.isHidden = false
+    }
+
+    func hide() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.hide() }
+            return
+        }
+        overlayWindow?.isHidden = true
+    }
+
+    private static func candidateScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let active = scenes.first(where: { $0.activationState == .foregroundActive }) {
+            return active
+        }
+        if let inactive = scenes.first(where: { $0.activationState == .foregroundInactive }) {
+            return inactive
+        }
+        return scenes.first
+    }
+}

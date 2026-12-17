@@ -1,0 +1,133 @@
+import SwiftUI
+import UIKit
+
+/// Pinch-to-zoom / double-tap-to-zoom image view backed by `UIScrollView`.
+struct ZoomableImageView: UIViewRepresentable {
+    let image: UIImage
+
+    func makeUIView(context: Context) -> ZoomingImageScrollView {
+        ZoomingImageScrollView(image: image)
+    }
+
+    func updateUIView(_ uiView: ZoomingImageScrollView, context: Context) {
+        uiView.updateImageIfNeeded(image)
+    }
+}
+
+final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
+    private let imageView = UIImageView()
+    private var lastBoundsSize: CGSize = .zero
+    private let maximumScale: CGFloat = 5.0
+
+    init(image: UIImage) {
+        super.init(frame: .zero)
+        delegate = self
+        backgroundColor = .black
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        alwaysBounceVertical = true
+        alwaysBounceHorizontal = true
+        bouncesZoom = true
+        decelerationRate = .fast
+        contentInsetAdjustmentBehavior = .never
+        minimumZoomScale = 1.0
+        maximumZoomScale = maximumScale
+
+        imageView.image = image
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = false
+        addSubview(imageView)
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTap)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateImageIfNeeded(_ image: UIImage) {
+        if imageView.image !== image {
+            imageView.image = image
+            setZoomScale(minimumZoomScale, animated: false)
+            lastBoundsSize = .zero
+            setNeedsLayout()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if bounds.size != lastBoundsSize {
+            let wasAtMinimum = zoomScale <= minimumZoomScale + 0.001
+            lastBoundsSize = bounds.size
+            if wasAtMinimum {
+                zoomScale = minimumZoomScale
+                configureImageFrame()
+                contentSize = imageView.frame.size
+            } else {
+                configureImageFrame()
+                contentSize = imageView.frame.size
+            }
+            centerImage()
+        }
+    }
+
+    private func configureImageFrame() {
+        guard let image = imageView.image, image.size.width > 0, image.size.height > 0 else {
+            imageView.frame = bounds
+            return
+        }
+        let widthRatio = bounds.width / image.size.width
+        let heightRatio = bounds.height / image.size.height
+        let scale = min(widthRatio, heightRatio)
+        imageView.frame = CGRect(
+            x: 0,
+            y: 0,
+            width: image.size.width * scale,
+            height: image.size.height * scale
+        )
+    }
+
+    private func centerImage() {
+        let boundsSize = bounds.size
+        var frame = imageView.frame
+        if frame.size.width < boundsSize.width {
+            frame.origin.x = (boundsSize.width - frame.size.width) / 2
+        } else {
+            frame.origin.x = 0
+        }
+        if frame.size.height < boundsSize.height {
+            frame.origin.y = (boundsSize.height - frame.size.height) / 2
+        } else {
+            frame.origin.y = 0
+        }
+        imageView.frame = frame
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        centerImage()
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        if zoomScale > minimumZoomScale + 0.01 {
+            setZoomScale(minimumZoomScale, animated: true)
+            return
+        }
+        let targetScale = min(maximumScale, 2.6)
+        let location = recognizer.location(in: imageView)
+        let size = CGSize(width: bounds.width / targetScale, height: bounds.height / targetScale)
+        let rect = CGRect(
+            x: location.x - size.width / 2,
+            y: location.y - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+        zoom(to: rect, animated: true)
+    }
+}
