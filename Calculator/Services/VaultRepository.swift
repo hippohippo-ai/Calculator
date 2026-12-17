@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import AVFoundation
+import ImageIO
 import CryptoKit
 
 enum VaultRepositoryError: LocalizedError {
@@ -178,7 +179,7 @@ final class VaultRepository: ObservableObject {
                 includingPropertiesForKeys: nil,
                 options: []
             ) else { return }
-            let photoExtensions: Set<String> = ["heic", "jpg", "jpeg", "tiff", "tif", "png"]
+            let photoExtensions: Set<String> = ["heic", "jpg", "jpeg", "tiff", "tif", "png", "dng"]
             var handledPaths = Set<String>()
             for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 guard !handledPaths.contains(url.path) else { continue }
@@ -191,11 +192,16 @@ final class VaultRepository: ObservableObject {
                     mediaKind = .video
                 } else if photoExtensions.contains(ext) {
                     mediaKind = .photo
-                    // Pair a photo with its Live companion clip when both survived.
+                    // Pair a photo with its Live companion when both survived. Real
+                    // system Live Photos use `.mov`; legacy clips use `.mp4`.
                     let liveStem = url.deletingPathExtension().lastPathComponent + "_Live"
-                    let liveURL = url.deletingLastPathComponent().appendingPathComponent("\(liveStem).mp4")
-                    if fm.fileExists(atPath: liveURL.path) {
-                        liveVideoURL = liveURL
+                    for liveExtension in ["mov", "mp4"] {
+                        let candidate = url.deletingLastPathComponent()
+                            .appendingPathComponent("\(liveStem).\(liveExtension)")
+                        if fm.fileExists(atPath: candidate.path) {
+                            liveVideoURL = candidate
+                            break
+                        }
                     }
                 } else {
                     continue
@@ -433,7 +439,8 @@ final class VaultRepository: ObservableObject {
             if let self = self, let key = self.masterKey {
                 let url = self.paths.filesDirectory.appendingPathComponent(item.displayedFileName)
                 if let plaintext = try? VaultCrypto.decryptToData(at: url, using: key) {
-                    image = UIImage(data: plaintext)
+                    let ext = (item.editedFileExtension ?? (item.originalName as NSString).pathExtension).lowercased()
+                    image = Self.decodePhotoData(plaintext, preferEmbeddedThumbnail: ext == "dng")
                 }
             }
             DispatchQueue.main.async { completion(image) }
@@ -446,6 +453,39 @@ final class VaultRepository: ObservableObject {
                 continuation.resume(returning: image)
             }
         }
+    }
+
+    /// Decodes photo bytes through ImageIO. For ProRAW DNG files this prefers the embedded
+    /// preview so a 48MP RAW is not fully expanded for display or editing; `UIImage(data:)`
+    /// and an ImageIO-generated thumbnail remain as fallbacks.
+    private static func decodePhotoData(_ data: Data, preferEmbeddedThumbnail: Bool) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        if preferEmbeddedThumbnail {
+            let embeddedOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 4096
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, embeddedOptions as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        if let image = UIImage(data: data) {
+            return image
+        }
+        let fallbackOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4096
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     /// Decrypts any item into a `.complete`-protected file under `tmp/viewer`.
@@ -783,9 +823,10 @@ final class VaultRepository: ObservableObject {
             throw VaultRepositoryError.storageFailure("加密“\(safeName)”失败：\(error.localizedDescription)")
         }
 
-        // The silent Live companion clip is optional: if it fails to encrypt, the photo
-        // is still imported normally.
+        // The Live companion (system `.mov` or legacy silent `.mp4`) is optional: if it
+        // fails to encrypt, the photo is still imported normally.
         var liveVideoName: String?
+        var liveVideoExtension: String?
         var liveVideoBlobURL: URL?
         if let liveVideoURL = liveVideoURL, fm.fileExists(atPath: liveVideoURL.path) {
             let candidateName = "\(UUID().uuidString).vlt"
@@ -793,6 +834,7 @@ final class VaultRepository: ObservableObject {
             do {
                 try VaultCrypto.encryptFile(at: liveVideoURL, to: candidateURL, using: key)
                 liveVideoName = candidateName
+                liveVideoExtension = liveVideoURL.pathExtension.lowercased()
                 liveVideoBlobURL = candidateURL
             } catch {
                 try? fm.removeItem(at: candidateURL)
@@ -823,7 +865,8 @@ final class VaultRepository: ObservableObject {
             durationSeconds: nil,
             pixelWidth: nil,
             pixelHeight: nil,
-            liveVideoFileName: liveVideoName
+            liveVideoFileName: liveVideoName,
+            liveVideoFileExtension: liveVideoExtension
         )
         workingIndex.items.append(item)
         index = workingIndex

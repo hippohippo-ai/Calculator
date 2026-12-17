@@ -43,7 +43,8 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    /// Live-style capture: each photo also saves a short silent companion clip.
+    /// Live-style capture: real system Live Photo when single-lens and strict silent
+    /// shutter is supported, otherwise a short silent companion clip.
     /// Mutually exclusive with `proRAWEnabled`.
     @Published var livePhotoEnabled: Bool {
         didSet {
@@ -54,7 +55,8 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    /// Pro RAW mode: photos are saved as lossless TIFF masters.
+    /// Pro RAW mode: Apple ProRAW DNG when single-lens, supported and strict silent
+    /// shutter is available; otherwise lossless TIFF masters.
     /// Mutually exclusive with `livePhotoEnabled`.
     @Published var proRAWEnabled: Bool {
         didSet {

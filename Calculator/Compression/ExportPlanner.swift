@@ -49,7 +49,7 @@ enum ExportPlanner {
             if let liveName = item.liveVideoFileName, !item.isEdited {
                 let stem = (fileName as NSString).deletingPathExtension
                 rawEntries.append(RawEntry(
-                    rawPath: "\(directory)/\(stem)_Live.mp4",
+                    rawPath: "\(directory)/\(stem)_Live.\(item.liveVideoExtension)",
                     item: item,
                     encryptedFileNameOverride: liveName
                 ))

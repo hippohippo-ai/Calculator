@@ -130,7 +130,7 @@ struct SettingsView: View {
                 } header: {
                     Text("存储与隐私")
                 } footer: {
-                    Text("所有拍摄与导入的文件、缩略图及索引均以密文保存于应用沙盒，不出现在“文件”App 或“照片”App 中；照片的原图、编辑后的版本与实况短片全部加密保存。导出时解密的临时文件与压缩包会在分享面板关闭后立即清除。")
+                    Text("所有拍摄与导入的文件、缩略图及索引均以密文保存于应用沙盒，不出现在“文件”App 或“照片”App 中；照片的原图、编辑后的版本与实况内容全部加密保存。导出时解密的临时文件与压缩包会在分享面板关闭后立即清除。")
                 }
             }
             .listStyle(.insetGrouped)
@@ -212,9 +212,9 @@ struct SettingsView: View {
         let audio = settings.recordAudio ? "开" : "关"
         let photoText: String
         if settings.proRAWEnabled {
-            photoText = "Pro RAW（无损 TIFF）"
+            photoText = "Apple Pro RAW（DNG / TIFF 回退）"
         } else if settings.livePhotoEnabled {
-            photoText = "Live + \(settings.photoFormat.title)"
+            photoText = "Live（系统实况 / 静音短片回退）+ \(settings.photoFormat.title)"
         } else {
             photoText = settings.photoFormat.title
         }

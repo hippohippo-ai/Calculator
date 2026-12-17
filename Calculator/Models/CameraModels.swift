@@ -167,9 +167,13 @@ struct CameraConfiguration: Equatable {
     var codec: VideoCodec
     var photoFormat: PhotoFormat
     var photoQuality: Double
-    /// Captures a short silent companion clip with each photo. Mutually exclusive with Pro RAW.
+    /// Captures a real system Live Photo when single-lens and strict silent shutter is
+    /// supported; otherwise falls back to a short silent companion clip. Mutually exclusive
+    /// with Pro RAW.
     var livePhotoEnabled: Bool
-    /// Saves photos as lossless TIFF instead of HEIC/JPEG. Mutually exclusive with Live.
+    /// Saves an Apple ProRAW DNG when single-lens, supported by the camera/lens and strict
+    /// silent shutter is supported; otherwise falls back to lossless TIFF. Mutually exclusive
+    /// with Live.
     var proRAWEnabled: Bool
     var recordAudio: Bool
     var hapticsEnabled: Bool
@@ -187,8 +191,38 @@ struct CameraConfiguration: Equatable {
         indicatorEnabled: false
     )
 
+}
+
+/// Actual capture pipeline selected for this camera session after hardware, format and
+/// strict-silence checks. Real system modes require `AVCapturePhotoOutput` with shutter
+/// sound suppression guaranteed; everything else stays on the legacy silent pipeline.
+enum CameraPhotoCaptureMode: String, Equatable {
+    /// Video frame grab encoded as HEIC/JPEG.
+    case standard
+    /// Fallback Live mode: still frame plus a short silent `_Live.mp4` clip.
+    case legacyLiveClip
+    /// Fallback Pro RAW mode: lossless TIFF from a video frame.
+    case legacyLosslessTIFF
+    /// Real system Live Photo: `AVCapturePhotoOutput` still plus paired `_Live.mov`.
+    case systemLivePhoto
+    /// Real Apple ProRAW: DNG from `AVCapturePhotoOutput`.
+    case appleProRAW
+
+    var isSystemCapture: Bool {
+        self == .systemLivePhoto || self == .appleProRAW
+    }
+
     /// Extension of the raw photo file written under `.work/camera`.
-    var photoFileExtension: String { proRAWEnabled ? "tiff" : photoFormat.fileExtension }
+    func photoFileExtension(for configuration: CameraConfiguration) -> String {
+        switch self {
+        case .appleProRAW:
+            return "dng"
+        case .legacyLosslessTIFF:
+            return "tiff"
+        case .standard, .legacyLiveClip, .systemLivePhoto:
+            return configuration.photoFormat.fileExtension
+        }
+    }
 }
 
 /// Raw camera output waiting to be encrypted and imported by `VaultRepository`.
@@ -197,7 +231,8 @@ struct PendingCameraMedia {
     let fileURL: URL
     let lens: CameraLens?
     let recordedAt: Date
-    /// Optional silent clip that accompanies a Live-mode photo.
+    /// Optional companion clip that accompanies a Live-mode photo: a system-paired `.mov`
+    /// for real Live Photos, or a short `.mp4` clip for the silent fallback.
     var liveClipURL: URL? = nil
 }
 

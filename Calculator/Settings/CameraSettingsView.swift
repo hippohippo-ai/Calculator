@@ -222,7 +222,11 @@ struct CameraSettingsView: View {
         if isDualSelected {
             return "双摄兼容性提示：双路并发时上限为 1080p 30fps。选择 4K 会自动降为 1080p；系统会按“1080p binned → 1080p → 720p binned → 720p”依次尝试，并在每次提交后校验 hardwareCost ≤ 1.0 与 systemPressureCost，超出硬件负载时自动回退，避免总线带宽溢出导致黑屏或闪退。"
         }
-        return "单摄模式按所选分辨率以 30fps 录制；若设备没有对应的 16:9 格式，会自动选择最接近的可用格式。双摄并发时会自动限制到 1080p 30fps 并在必要时使用 binned 格式。"
+        let base = "单摄模式按所选分辨率以 30fps 录制；若设备没有对应的 16:9 格式，会自动选择最接近的可用格式。双摄并发时会自动限制到 1080p 30fps 并在必要时使用 binned 格式。"
+        if settings.livePhotoEnabled || settings.proRAWEnabled {
+            return base + " 启用系统实况照片或 Apple Pro RAW 时，单摄会话按系统 .photo 拍照管线运行，录像使用预览尺寸视频帧，分辨率与画幅可能低于所选设置。"
+        }
+        return base
     }
 
     // MARK: - Photo
@@ -231,8 +235,8 @@ struct CameraSettingsView: View {
         Section {
             Toggle(isOn: $settings.livePhotoEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("实况照片（Live）")
-                    Text("拍照时同时录制约 2 秒静音实况短片，与照片一起加密保存；在查看器中长按照片播放。与 Pro RAW 互斥。")
+                    Text("实况照片（Live Photo）")
+                    Text("单摄且系统允许严格静音时，优先拍摄真实系统实况照片（始终无声、不添加麦克风输入，照片与 .mov 配对保存）；受限地区、双摄、不支持或开启“录像时同时录音”时自动回退为约 2 秒静音短片。查看器内长按播放。与 Apple Pro RAW 互斥。")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                         .fixedSize(horizontal: false, vertical: true)
@@ -242,8 +246,8 @@ struct CameraSettingsView: View {
 
             Toggle(isOn: $settings.proRAWEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Pro RAW（无损 TIFF 原片）")
-                    Text("照片以无损 TIFF 原片加密保存，不进行有损压缩。隐藏相机不使用 AVCapturePhotoOutput，因此不生成 Apple ProRAW DNG。与实况照片互斥。")
+                    Text("Apple Pro RAW（DNG 原片）")
+                    Text("单摄、Pro 机型支持所选镜头且系统允许严格静音时，优先保存真实 Apple ProRAW DNG；双摄、非 Pro 镜头、不支持或受限地区自动回退为无损 TIFF。与实况照片互斥。")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                         .fixedSize(horizontal: false, vertical: true)
@@ -282,12 +286,12 @@ struct CameraSettingsView: View {
 
     private var photoFooter: String {
         if settings.proRAWEnabled {
-            return "Pro RAW 已开启：照片固定为无损 TIFF 原片（照片格式与画质设置暂不生效）。Pro RAW 与实况照片互斥，开启一个会自动关闭另一个。所有拍摄内容只加密保存在图库，绝不写入系统相册。"
+            return "Apple Pro RAW 已开启：单摄、支持所选镜头的 Pro 机型且系统确认可严格静音时，保存真实 DNG 原片（照片格式与画质设置暂不生效）；双摄、非 Pro 镜头、不支持或受限地区自动回退为无损 TIFF。与实况照片互斥，开启一个会自动关闭另一个。所有内容只加密保存在图库，绝不写入系统相册。"
         }
         if settings.livePhotoEnabled {
-            return "实况照片已开启：拍照时同时保存约 2 秒静音实况短片，与照片一起加密保存（照片仍按 \(settings.photoFormat.title) 编码）。实况与 Pro RAW 互斥，开启一个会自动关闭另一个。照片直接由视频流帧编码，全程静音且无闪光灯。"
+            return "实况照片已开启：单摄且系统确认可严格静音时，使用系统 Live Photo（始终无声，不添加麦克风输入；照片按 \(settings.photoFormat.title) 编码，配对 .mov 同步加密）；受限地区、双摄、不支持或开启“录像时同时录音”时自动回退为约 2 秒静音短片，录像仍可正常录音。与 Apple Pro RAW 互斥。"
         }
-        return "照片直接由视频流帧编码为 \(settings.photoFormat.title)，不使用系统快门，全程物理静音且无闪光灯。可开启实况照片（附加 2 秒静音短片）或 Pro RAW（无损 TIFF 原片），两者互斥。画质越高，文件越大。"
+        return "普通拍照继续由视频流取帧编码为 \(settings.photoFormat.title)，不使用系统快门，全程物理静音且无闪光灯。可开启实况照片（真实 Live Photo / 静音短片回退）或 Apple Pro RAW（真实 DNG / 无损 TIFF 回退），两者互斥。画质越高，文件越大。"
     }
 
     // MARK: - Behavior
@@ -339,13 +343,13 @@ struct CameraSettingsView: View {
         Section {
             noteRow(
                 icon: "speaker.slash.fill",
-                title: "物理级静音拍照",
-                detail: "统一从 AVCaptureVideoDataOutput 取帧并编码为 HEIC / JPEG（Pro RAW 模式为无损 TIFF），不使用 AVCapturePhotoOutput，避免系统快门声并兼容双摄并发。"
+                title: "严格静音优先（iOS 18+）",
+                detail: "仅当 AVCapturePhotoOutput 报告 isShutterSoundSuppressionSupported 为真（系统允许抑制快门声）时，才在单摄模式启用真实 Live Photo 或 Apple Pro RAW，并在每次拍摄显式开启快门静音；否则（例如受快门声限制的地区）自动回退到视频流取帧 + 静音短片 / 无损 TIFF。双摄与普通拍照始终使用视频流取帧，不使用系统快门。"
             )
             noteRow(
                 icon: "livephoto",
                 title: "实况与 Pro RAW（互斥）",
-                detail: "实况：拍照时额外写入约 2 秒静音短片并加密保存，长按照片播放。Pro RAW：照片以无损 TIFF 原片保存。两者不能同时开启；原图、编辑后的版本与实况短片全部加密存储，不会出现在系统相册。"
+                detail: "真实实况照片仅在单摄可用时保存照片 + 配对 .mov，且始终不添加麦克风输入、保持无声（开启“录像时同时录音”时自动使用静音短片回退，保证录像仍可录音）。真实 ProRAW 仅在单摄且支持所选镜头的机型保存 DNG；回退模式分别生成约 2 秒静音短片（.mp4）与无损 TIFF。所有原图、实况内容与编辑副本都加密存储，不会出现在系统相册。"
             )
             noteRow(
                 icon: "bolt.slash.fill",

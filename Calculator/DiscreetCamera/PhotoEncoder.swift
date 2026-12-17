@@ -7,10 +7,11 @@ import UniformTypeIdentifiers
 
 /// Converts a single video frame into a HEIC, JPEG or lossless TIFF file.
 ///
-/// `AVCapturePhotoOutput` is intentionally never used: frames come from
-/// `AVCaptureVideoDataOutput` → `CVPixelBuffer` → `CIImage` → `CGImage` → image destination,
-/// which is completely silent on every regional iPhone model. Pro RAW mode (`lossless`)
-/// writes a lossless TIFF instead of a system Apple ProRAW DNG.
+/// This is the legacy silent fallback (and the normal photo/dual-camera pipeline): frames
+/// come from `AVCaptureVideoDataOutput` → `CVPixelBuffer` → `CIImage` → `CGImage` → image
+/// destination. Real system Live Photos and Apple ProRAW are only captured through
+/// `SystemPhotoCaptureCoordinator` when shutter sound suppression is guaranteed; Pro RAW
+/// fallback mode (`lossless`) writes a lossless TIFF instead of a ProRAW DNG.
 enum PhotoEncoder {
     private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
 
@@ -72,7 +73,7 @@ enum PhotoEncoder {
         }
     }
 
-    /// Writes a lossless TIFF (Pro RAW mode). ImageIO's TIFF writer uses lossless
+    /// Writes a lossless TIFF (Pro RAW fallback mode). ImageIO's TIFF writer uses lossless
     /// compression and never applies the lossy HEIC/JPEG quantizer.
     private static func encodeLossless(cgImage: CGImage, to url: URL) throws {
         let uti = UTType.tiff.identifier as CFString

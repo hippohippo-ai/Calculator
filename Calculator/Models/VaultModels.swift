@@ -90,8 +90,11 @@ struct VaultItem: Identifiable, Codable, Hashable {
     var editedFileName: String?
     /// File extension of the edited copy (e.g. `jpg` or `tiff`).
     var editedFileExtension: String?
-    /// Optional encrypted silent Live companion clip (`.vlt`) captured with the photo.
+    /// Optional encrypted Live companion clip (`.vlt`) captured with the photo.
     var liveVideoFileName: String?
+    /// Container extension of the Live companion: `mov` for a real system Live Photo,
+    /// `mp4` for the legacy silent companion clip. Nil on old indexes defaults to `mp4`.
+    var liveVideoFileExtension: String?
     /// Random UUID file name (with `.vltthumb` suffix) inside `.VaultData/thumbnails/`.
     var thumbnailFileName: String?
     var folderID: UUID
@@ -123,6 +126,7 @@ struct VaultItem: Identifiable, Codable, Hashable {
         editedFileName: String? = nil,
         editedFileExtension: String? = nil,
         liveVideoFileName: String? = nil,
+        liveVideoFileExtension: String? = nil,
         deletedAt: Date? = nil
     ) {
         self.id = id
@@ -133,6 +137,7 @@ struct VaultItem: Identifiable, Codable, Hashable {
         self.editedFileName = editedFileName
         self.editedFileExtension = editedFileExtension
         self.liveVideoFileName = liveVideoFileName
+        self.liveVideoFileExtension = liveVideoFileExtension
         self.thumbnailFileName = thumbnailFileName
         self.folderID = folderID
         self.fileSize = fileSize
@@ -152,6 +157,20 @@ struct VaultItem: Identifiable, Codable, Hashable {
     var isEdited: Bool { editedFileName != nil }
 
     var isLivePhoto: Bool { liveVideoFileName != nil }
+
+    /// True only for a real system Live Photo pair (`.mov` written by AVCapturePhotoOutput).
+    /// Legacy silent companion clips (`.mp4`, or old index entries without an extension)
+    /// keep using the hold-to-play clip player.
+    var isSystemLivePhoto: Bool {
+        guard liveVideoFileName != nil else { return false }
+        return (liveVideoFileExtension ?? "mp4").lowercased() == "mov"
+    }
+
+    /// Extension to use for the companion clip inside exported archives.
+    var liveVideoExtension: String {
+        let raw = (liveVideoFileExtension ?? "mp4").lowercased()
+        return raw.isEmpty ? "mp4" : raw
+    }
 
     var isTrashed: Bool { deletedAt != nil }
 

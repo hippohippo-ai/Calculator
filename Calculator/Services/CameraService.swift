@@ -15,7 +15,10 @@ enum CameraStopReason {
 ///
 /// - `start` resolves camera (and, only if enabled, microphone) permission just-in-time.
 /// - A single lens uses `AVCaptureSession`; two lenses use `AVCaptureMultiCamSession`.
-/// - Photos are encoded from `AVCaptureVideoDataOutput` frames (never `AVCapturePhotoOutput`).
+/// - Real system Live Photos and Apple ProRAW are captured through `AVCapturePhotoOutput`
+///   only on a single lens and only when `isShutterSoundSuppressionSupported` is true on
+///   every capture. Otherwise (dual lens, unsupported lens/region) photos stay on the
+///   silent `AVCaptureVideoDataOutput` frame-grab pipeline and never touch `AVCapturePhotoOutput`.
 /// - Each lens writes its own video file via `LensRecorder`.
 /// - `stopAndTeardown` immediately stops recording (saving files), stops the capture session,
 ///   waits for in-flight photos/recording finishes and repository imports (`pendingSaveCount`),
@@ -60,6 +63,11 @@ final class CameraService: ObservableObject {
     private var audioProcessor: AudioStreamProcessor?
     private var activeVideoOutputs: [AVCaptureVideoDataOutput] = []
     private var activeAudioOutput: AVCaptureAudioDataOutput?
+    private var photoOutput: AVCapturePhotoOutput?
+    private var photoMode: CameraPhotoCaptureMode = .standard
+    /// Strong references to in-flight system photo delegates until they report completion.
+    private var activePhotoCaptures: [Int64: SystemPhotoCaptureCoordinator] = [:]
+    private var sessionStopInFlight = false
 
     private var currentConfiguration: CameraConfiguration?
     private var activeLenses: [CameraLens] = []
@@ -128,6 +136,9 @@ final class CameraService: ObservableObject {
         pendingSaveCount = 0
         recordingStreams.removeAll()
         firstFrameLenses.removeAll()
+        activePhotoCaptures.removeAll()
+        sessionStopInFlight = false
+        photoMode = .standard
         stopWaiters.removeAll()
         fileSerial = 0
 
@@ -298,6 +309,10 @@ final class CameraService: ObservableObject {
         self.audioProcessor = newAudioProcessor
         self.activeVideoOutputs = built.streams.map { $0.videoOutput }
         self.activeAudioOutput = built.audio?.audioOutput
+        self.photoOutput = built.photoOutput
+        self.photoMode = built.photoMode
+        self.activePhotoCaptures.removeAll()
+        self.sessionStopInFlight = false
         self.sessionTearDownComplete = false
         self.firstFrameLenses.removeAll()
 
@@ -357,7 +372,7 @@ final class CameraService: ObservableObject {
 
         if let session = session, !sessionTearDownComplete {
             state = .stopping(runID: runID)
-            stopSessionResources(runID: runID, session: session)
+            requestStopSessionResources(runID: runID)
             completion?(.failure(error))
             return
         }
@@ -405,13 +420,23 @@ final class CameraService: ObservableObject {
 
             if buildInFlight {
                 // `handleBuildResult` will discard the unstarted session and mark it stopped.
-            } else if let session = session, !sessionTearDownComplete {
-                stopSessionResources(runID: runID, session: session)
+            } else if session != nil, !sessionTearDownComplete {
+                requestStopSessionResources(runID: runID)
             } else {
                 sessionTearDownComplete = true
             }
             tryFinishStop(runID: runID)
         }
+    }
+
+    /// Stops the capture session unless a system photo capture is still in flight. Stopping
+    /// `AVCapturePhotoOutput` mid-capture can abort a real Live Photo or ProRAW request, so
+    /// the delegate completion callback retries this once the capture finishes.
+    private func requestStopSessionResources(runID: Int) {
+        guard let session = session, !sessionTearDownComplete, !sessionStopInFlight else { return }
+        guard activePhotoCaptures.isEmpty else { return }
+        sessionStopInFlight = true
+        stopSessionResources(runID: runID, session: session)
     }
 
     private func stopSessionResources(runID: Int, session: AVCaptureSession) {
@@ -433,6 +458,7 @@ final class CameraService: ObservableObject {
 
     private func markSessionStopped(runID: Int) {
         guard case .stopping(let active) = state, active == runID else { return }
+        sessionStopInFlight = false
         sessionTearDownComplete = true
         tryFinishStop(runID: runID)
     }
@@ -462,6 +488,10 @@ final class CameraService: ObservableObject {
         audioProcessor = nil
         activeVideoOutputs = []
         activeAudioOutput = nil
+        photoOutput = nil
+        photoMode = .standard
+        activePhotoCaptures.removeAll()
+        sessionStopInFlight = false
         pendingStartCompletion = nil
         recordingStreams.removeAll()
         firstFrameLenses.removeAll()
@@ -520,17 +550,27 @@ final class CameraService: ObservableObject {
         guard case .running(let runID) = state, isReady, !processors.isEmpty, let config = currentConfiguration else {
             return
         }
+        if photoMode.isSystemCapture {
+            if captureSystemPhoto(runID: runID, configuration: config) {
+                capturePulse += 1
+                if config.hapticsEnabled {
+                    CameraFeedback.photoCaptured()
+                }
+            }
+            return
+        }
         let now = Date()
         let currentProcessors = processors
         var remaining = currentProcessors.count
         var successCount = 0
         var lastFailure: CameraError?
 
-        let usesLiveClip = config.livePhotoEnabled && !config.proRAWEnabled
+        let mode = photoMode
+        let usesLiveClip = mode == .legacyLiveClip
         for processor in currentProcessors {
             fileSerial += 1
             let base = FileNames.cameraBaseName(mediaType: .photo, lens: processor.lens, sequence: fileSerial, date: now)
-            let outputURL = paths.cameraWorkDirectory.appendingPathComponent("\(base).\(config.photoFileExtension)")
+            let outputURL = paths.cameraWorkDirectory.appendingPathComponent("\(base).\(mode.photoFileExtension(for: config))")
             let liveClipURL = usesLiveClip
                 ? paths.cameraWorkDirectory.appendingPathComponent("\(base)_Live.mp4")
                 : nil
@@ -541,7 +581,7 @@ final class CameraService: ObservableObject {
                 to: outputURL,
                 format: config.photoFormat,
                 quality: config.photoQuality,
-                lossless: config.proRAWEnabled,
+                lossless: mode == .legacyLosslessTIFF,
                 liveClipURL: liveClipURL,
                 codec: config.codec
             ) { [weak self] result in
@@ -569,6 +609,96 @@ final class CameraService: ObservableObject {
         if config.hapticsEnabled {
             CameraFeedback.photoCaptured()
         }
+    }
+
+    /// Starts one real system photo capture (single lens only). Returns false when the
+    /// strict-silence gate or required system format is unavailable, without ever calling
+    /// `capturePhoto(with:delegate:)` in an unverified silent state.
+    private func captureSystemPhoto(runID: Int, configuration: CameraConfiguration) -> Bool {
+        guard case .running(let activeRun) = state, activeRun == runID,
+              let photoOutput = photoOutput,
+              let lens = processors.first?.lens else {
+            return false
+        }
+        let mode = photoMode
+        guard mode.isSystemCapture else { return false }
+
+        // Final strict-silence gate at capture time. If suppression cannot be guaranteed,
+        // abort instead of risking a shutter sound.
+        guard photoOutput.isShutterSoundSuppressionSupported else {
+            onError?(.configurationFailed("当前环境无法确认系统快门静音，已取消系统格式拍照。"))
+            return false
+        }
+
+        let now = Date()
+        fileSerial += 1
+        let base = FileNames.cameraBaseName(mediaType: .photo, lens: lens, sequence: fileSerial, date: now)
+        let outputURL = paths.cameraWorkDirectory.appendingPathComponent("\(base).\(mode.photoFileExtension(for: configuration))")
+
+        let photoSettings: AVCapturePhotoSettings
+        var liveMovieURL: URL?
+        switch mode {
+        case .systemLivePhoto:
+            let codec: AVVideoCodecType = configuration.photoFormat == .heic ? .hevc : .jpeg
+            guard photoOutput.availablePhotoCodecTypes.contains(codec) else {
+                onError?(.photoFailed)
+                return false
+            }
+            let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
+            let movieURL = paths.cameraWorkDirectory.appendingPathComponent("\(base)_Live.mov")
+            settings.livePhotoMovieFileURL = movieURL
+            settings.photoQualityPrioritization = .quality
+            liveMovieURL = movieURL
+            photoSettings = settings
+        case .appleProRAW:
+            guard let rawFormat = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+                AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+            }) else {
+                onError?(.photoFailed)
+                return false
+            }
+            let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
+            settings.photoQualityPrioritization = .quality
+            photoSettings = settings
+        default:
+            return false
+        }
+
+        // Flash defaults to off and the torch is forced off. Suppression is explicitly
+        // enabled for every request because the output reported support above.
+        photoSettings.isShutterSoundSuppressionEnabled = true
+        let dimensions = photoOutput.maxPhotoDimensions
+        if dimensions.width > 0, dimensions.height > 0 {
+            photoSettings.maxPhotoDimensions = dimensions
+        }
+
+        let captureID = photoSettings.uniqueID
+        let coordinator = SystemPhotoCaptureCoordinator(
+            mode: mode,
+            lens: lens,
+            recordedAt: now,
+            outputURL: outputURL,
+            liveMovieURL: liveMovieURL
+        ) { [weak self] result in
+            guard let self = self else { return }
+            self.activePhotoCaptures.removeValue(forKey: captureID)
+            switch result {
+            case .success(let pending):
+                self.deliverPending(pending)
+            case .failure:
+                self.finishPendingSave()
+                if case .running(let active) = self.state, active == runID {
+                    self.onError?(.photoFailed)
+                }
+            }
+            if case .stopping(let active) = self.state, active == runID, self.activePhotoCaptures.isEmpty {
+                self.requestStopSessionResources(runID: runID)
+            }
+        }
+        activePhotoCaptures[captureID] = coordinator
+        pendingSaveCount += 1
+        photoOutput.capturePhoto(with: photoSettings, delegate: coordinator)
+        return true
     }
 
     // MARK: - Recording

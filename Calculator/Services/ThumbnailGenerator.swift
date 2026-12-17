@@ -20,6 +20,19 @@ enum ThumbnailGenerator {
 
     private static func makeImageThumbnail(url: URL, maxPixelSize: CGFloat) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        // ProRAW DNG files carry a processed preview; prefer it, then fall back to a
+        // thumbnail rendered from the full RAW pixels.
+        if url.pathExtension.lowercased() == "dng" {
+            let embeddedOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, embeddedOptions as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
