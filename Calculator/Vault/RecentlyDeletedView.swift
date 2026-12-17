@@ -55,7 +55,11 @@ struct RecentlyDeletedView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .onAppear {
-            repository.purgeExpiredTrash()
+            repository.purgeExpiredTrash { result in
+                if case .failure(let error) = result {
+                    dialog = .error(errorMessage(error))
+                }
+            }
         }
         .alert(item: $dialog) { dialog in
             makeAlert(for: dialog)
@@ -212,13 +216,14 @@ struct RecentlyDeletedView: View {
 
     private func retentionLine(for item: VaultItem) -> String {
         guard let deletedAt = item.deletedAt else { return "可恢复" }
-        let remainingDays: Int
-        if let expiration = VaultRepository.trashExpirationDate(for: item) {
-            let seconds = expiration.timeIntervalSinceNow
-            remainingDays = max(1, Int((seconds / 86_400).rounded(.up)))
-        } else {
-            remainingDays = 1
+        guard let expiration = VaultRepository.trashExpirationDate(for: item) else {
+            return "删除于 \(VaultFormat.shortDate(deletedAt))"
         }
+        let seconds = expiration.timeIntervalSinceNow
+        if seconds <= 0 {
+            return "已到期 · 将自动永久删除"
+        }
+        let remainingDays = max(1, Int((seconds / 86_400).rounded(.up)))
         return "删除于 \(VaultFormat.shortDate(deletedAt)) · 剩余 \(remainingDays) 天"
     }
 
