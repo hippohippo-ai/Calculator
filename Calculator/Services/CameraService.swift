@@ -370,7 +370,7 @@ final class CameraService: ObservableObject {
         cancelReadyTimeout()
         isReady = false
 
-        if let session = session, !sessionTearDownComplete {
+        if session != nil, !sessionTearDownComplete {
             state = .stopping(runID: runID)
             requestStopSessionResources(runID: runID)
             completion?(.failure(error))
