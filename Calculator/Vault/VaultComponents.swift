@@ -181,10 +181,10 @@ struct DefaultPasswordBanner: View {
                 .foregroundColor(AppTheme.warning)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 4) {
-                Text("仍在使用默认密码 0000")
+                Text("仍在使用默认密码 000000")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(AppTheme.label)
-                Text("任何人输入 0000 即可进入图库。请尽快在设置中修改图库解锁密码。")
+                Text("任何人输入 000000 并按 = 即可进入图库。请尽快在设置中修改图库解锁密码（可混合数字与运算符）。")
                     .font(.system(size: 12))
                     .foregroundColor(AppTheme.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)

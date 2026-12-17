@@ -6,16 +6,25 @@ struct SettingsView: View {
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var settings: SettingsStore
     @Environment(\.dismiss) private var dismiss
+    @State private var faceIDStatus: FaceIDSupportStatus = FaceIDAuthenticator.supportStatus()
+    @State private var isConfirmingFaceID = false
+    @State private var faceIDError: String?
 
     var body: some View {
         NavigationStack {
             List {
-                if appModel.isDefaultGalleryPassword || appModel.isDefaultExportPassword {
+                if appModel.isDefaultGalleryPassword || appModel.isDefaultExportPassword || appModel.isLegacyGalleryPassword {
                     Section {
                         if appModel.isDefaultGalleryPassword {
                             defaultPasswordWarning(
-                                title: "图库解锁密码仍为默认值 0000",
-                                detail: "任何人输入 0000 并按 = 即可进入图库，请立即修改。"
+                                title: "图库解锁密码仍为默认值 000000",
+                                detail: "任何人输入 000000 并按 = 即可进入图库，请立即修改。"
+                            )
+                        }
+                        if appModel.isLegacyGalleryPassword {
+                            defaultPasswordWarning(
+                                title: "图库解锁密码仍为旧版格式",
+                                detail: "当前使用旧版 4–12 位纯数字密码，仍可正常解锁。请前往“修改图库解锁密码”，将密码改为新的 6 位数字或运算符（+ − × ÷）组合。"
                             )
                         }
                         if appModel.isDefaultExportPassword {
@@ -30,6 +39,41 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle(isOn: faceIDBinding) {
+                        HStack(spacing: 12) {
+                            IconBadge(systemName: "faceid", color: AppTheme.accent, size: 30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("使用 Face ID")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(AppTheme.label)
+                                Text(faceIDDetailText)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(AppTheme.secondaryLabel)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .tint(AppTheme.accent)
+                    .disabled(!faceIDStatus.isAvailable || isConfirmingFaceID)
+
+                    if let faceIDError = faceIDError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(AppTheme.danger)
+                                .padding(.top, 1)
+                            Text(faceIDError)
+                                .font(.system(size: 12))
+                                .foregroundColor(AppTheme.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } header: {
+                    Text("面容 ID 解锁")
+                } footer: {
+                    Text(faceIDFooter)
+                }
+
+                Section {
                     NavigationLink {
                         ChangePasswordView(kind: .gallery)
                     } label: {
@@ -38,8 +82,8 @@ struct SettingsView: View {
                             color: AppTheme.accent,
                             title: "修改图库解锁密码",
                             subtitle: appModel.isDefaultGalleryPassword
-                                ? "当前为默认密码 0000 · 4–12 位纯数字"
-                                : "用于在计算器输入密码并按 = 解锁 · 4–12 位纯数字"
+                                ? "当前为默认密码 000000 · 6 位数字或运算符"
+                                : "用于在计算器输入后按 = 解锁 · 6 位数字或 + − × ÷"
                         )
                     }
 
@@ -58,7 +102,7 @@ struct SettingsView: View {
                 } header: {
                     Text("双密码管理")
                 } footer: {
-                    Text("两套密码完全独立并分别保存在系统钥匙串（Keychain）中：图库密码只负责解锁，导出密码只负责加密压缩包，修改任意一个都不会影响另一个。")
+                    Text("两套密码完全独立并分别保存在系统钥匙串（Keychain）中：图库解锁密码为 6 位数字或运算符（+ − × ÷）组合，只负责解锁；导出密码只负责加密压缩包。修改任意一个都不会影响另一个。进入本设置页前需要再次输入图库解锁密码。")
                 }
 
                 Section {
@@ -99,7 +143,59 @@ struct SettingsView: View {
                     }
                 }
             }
+            .onAppear {
+                faceIDStatus = FaceIDAuthenticator.supportStatus()
+            }
         }
+    }
+
+    // MARK: - Face ID
+
+    private var faceIDBinding: Binding<Bool> {
+        Binding(
+            get: { settings.faceIDEnabled },
+            set: { newValue in
+                guard !isConfirmingFaceID else { return }
+                if newValue {
+                    let status = FaceIDAuthenticator.supportStatus()
+                    faceIDStatus = status
+                    guard status.isAvailable else { return }
+                    faceIDError = nil
+                    isConfirmingFaceID = true
+                    appModel.confirmFaceIDForEnabling { success in
+                        isConfirmingFaceID = false
+                        if success {
+                            settings.faceIDEnabled = true
+                        } else {
+                            faceIDError = "Face ID 验证未通过，未开启。请重试。"
+                        }
+                    }
+                } else {
+                    faceIDError = nil
+                    settings.faceIDEnabled = false
+                }
+            }
+        )
+    }
+
+    private var faceIDDetailText: String {
+        if isConfirmingFaceID {
+            return "正在验证面容 ID…"
+        }
+        if !faceIDStatus.isAvailable {
+            return faceIDStatus.message
+        }
+        if settings.faceIDEnabled {
+            return "已开启：输入解锁密码并按 = 后，还需通过面容 ID 验证"
+        }
+        return "已关闭：输入解锁密码并按 = 后，直接进入隐藏图库"
+    }
+
+    private var faceIDFooter: String {
+        if !faceIDStatus.isAvailable {
+            return "开启后可选择使用 Face ID：每次输入正确的图库解锁密码后，还需通过面容 ID 验证才能进入隐藏图库。只有硬件支持 Face ID 且已录入面容的设备才能开启；开启前会先进行一次面容 ID 验证。"
+        }
+        return "开启后，在计算器输入正确解锁密码并按 = 后，还需通过 Face ID 验证才会进入隐藏图库；关闭时输入密码后直接进入。开启前会先验证一次面容 ID。修改此设置前必须先通过图库解锁密码验证。如果之后在系统设置中移除或停用面容 ID，将自动关闭此选项并使用密码直接解锁；面容 ID 暂时锁定期间需先用设备密码解锁设备。"
     }
 
     private var cameraSummary: String {

@@ -16,6 +16,7 @@ final class SettingsStore: ObservableObject {
         static let hapticsEnabled = "settings.camera.hapticsEnabled.v1"
         static let indicatorEnabled = "settings.camera.indicatorEnabled.v1"
         static let selectedLenses = "settings.camera.selectedLenses.v1"
+        static let faceIDEnabled = "settings.security.faceIDEnabled.v1"
     }
 
     private let defaults: UserDefaults
@@ -81,6 +82,13 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(selectedLenses.map { $0.rawValue }, forKey: Keys.selectedLenses) }
     }
 
+    /// When true, entering the correct gallery unlock password must be followed by a
+    /// successful Face ID check before the vault opens. Hardware support is checked before
+    /// this can be turned on; when false (default) the password alone unlocks the vault.
+    @Published var faceIDEnabled: Bool {
+        didSet { defaults.set(faceIDEnabled, forKey: Keys.faceIDEnabled) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -110,6 +118,7 @@ final class SettingsStore: ObservableObject {
         let livePhoto = storedLive
         let proRAW = livePhoto ? false : storedProRAW
 
+        let faceID = defaults.bool(forKey: Keys.faceIDEnabled)
         let storedLensNames = defaults.stringArray(forKey: Keys.selectedLenses) ?? []
         let storedLenses = CameraLens.allCases.filter { storedLensNames.contains($0.rawValue) }
         let lenses = storedLensNames.isEmpty ? [CameraLens.backWide] : Array(storedLenses.prefix(2))
@@ -124,6 +133,7 @@ final class SettingsStore: ObservableObject {
         self.hapticsEnabled = haptics
         self.indicatorEnabled = indicator
         self.selectedLenses = lenses
+        self.faceIDEnabled = faceID
     }
 
     var cameraConfiguration: CameraConfiguration {

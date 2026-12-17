@@ -20,7 +20,7 @@ enum PasswordChangeKind: Equatable {
 
     var newPasswordTitle: String {
         switch self {
-        case .gallery: return "新图库解锁密码（4–12 位纯数字）"
+        case .gallery: return "新图库解锁密码（6 位数字或运算符）"
         case .export: return "新导出密码（4–128 位）"
         }
     }
@@ -41,14 +41,14 @@ enum PasswordChangeKind: Equatable {
 
     var newPlaceholder: String {
         switch self {
-        case .gallery: return "输入 4–12 位纯数字新密码"
+        case .gallery: return "输入 6 位新密码（数字或 + − × ÷）"
         case .export: return "输入 4–128 位新密码"
         }
     }
 
     var confirmPlaceholder: String {
         switch self {
-        case .gallery: return "再次输入新密码"
+        case .gallery: return "再次输入 6 位新密码"
         case .export: return "再次输入新密码"
         }
     }
@@ -164,6 +164,14 @@ struct ChangePasswordView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
+                if kind == .gallery {
+                    ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
+                        Button(symbol) {
+                            insertGallerySymbol(symbol)
+                        }
+                        .accessibilityLabel(operatorAccessibilityLabel(symbol))
+                    }
+                }
                 Spacer()
                 Button("完成") {
                     focusedField = nil
@@ -176,9 +184,12 @@ struct ChangePasswordView: View {
         switch kind {
         case .gallery:
             if appModel.isDefaultGalleryPassword {
-                return "当前图库解锁密码仍为默认密码 0000。请先在“原图库解锁密码”中输入 0000，再设置只有你知道的新密码。新密码必须为 4–12 位纯数字，用于在计算器输入后按 = 解锁。"
+                return "当前图库解锁密码仍为默认密码 000000。请先在“原图库解锁密码”中输入 000000，再设置只有你知道的新密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后按 = 解锁。"
             }
-            return "修改前必须验证原图库解锁密码。新密码必须为 4–12 位纯数字。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
+            if appModel.isLegacyGalleryPassword {
+                return "当前图库使用旧版纯数字解锁密码（4–12 位），仍可正常解锁。验证原密码后，请将新密码设置为 6 位数字与运算符（+ − × ÷）组合。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
+            }
+            return "修改前必须验证原图库解锁密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后按 = 解锁。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
         case .export:
             if appModel.isDefaultExportPassword {
                 return "当前导出密码仍为初始默认值 0000。请先在“原导出密码”中输入 0000，再设置独立的导出密码。新密码长度为 4–128 位，不能包含换行或控制字符。"
@@ -224,7 +235,8 @@ struct ChangePasswordView: View {
                 }
                 .onChange(of: text.wrappedValue) { newValue in
                     if kind == .gallery {
-                        let filtered = String(newValue.filter { $0.isNumber }.prefix(PasswordPolicy.galleryMaxLength))
+                        let limit = field == .old ? PasswordPolicy.legacyGalleryMaxLength : PasswordPolicy.galleryLength
+                        let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: limit)
                         if filtered != newValue {
                             text.wrappedValue = filtered
                         }
@@ -236,6 +248,40 @@ struct ChangePasswordView: View {
                 }
         }
         .padding(.vertical, 3)
+    }
+
+    private func insertGallerySymbol(_ symbol: String) {
+        switch focusedField {
+        case .old:
+            oldPassword = PasswordPolicy.normalizeGalleryInput(
+                oldPassword + symbol,
+                maxLength: PasswordPolicy.legacyGalleryMaxLength
+            )
+        case .new:
+            newPassword = PasswordPolicy.normalizeGalleryInput(
+                newPassword + symbol,
+                maxLength: PasswordPolicy.galleryLength
+            )
+        case .confirm:
+            confirmPassword = PasswordPolicy.normalizeGalleryInput(
+                confirmPassword + symbol,
+                maxLength: PasswordPolicy.galleryLength
+            )
+        case .none:
+            break
+        }
+        errorMessage = nil
+        successMessage = nil
+    }
+
+    private func operatorAccessibilityLabel(_ symbol: String) -> String {
+        switch symbol {
+        case "+": return "加号"
+        case "−": return "减号"
+        case "×": return "乘号"
+        case "÷": return "除号"
+        default: return symbol
+        }
     }
 
     private func advanceFocus(from field: Field) {
@@ -280,12 +326,12 @@ struct ChangePasswordView: View {
         switch kind {
         case .gallery:
             guard PasswordPolicy.isValidGalleryPassword(newPassword) else {
-                errorMessage = "新图库解锁密码必须为 4–12 位纯数字。"
+                errorMessage = "新图库解锁密码必须为 6 位，由数字和运算符（+ − × ÷）组成。"
                 return
             }
             do {
                 try appModel.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword)
-                handleSuccess("图库解锁密码已修改。下次解锁请使用新密码；导出密码保持不变。")
+                handleSuccess("图库解锁密码已修改为新的 6 位密码。下次解锁请使用新密码；导出密码保持不变。")
             } catch {
                 errorMessage = errorText(error)
             }

@@ -82,6 +82,7 @@ targets:
         NSMicrophoneUsageDescription: "仅在您开启“录像时同时录音”并录制视频时，才需要访问麦克风采集声音。默认关闭，开启前不会请求权限。"
         NSPhotoLibraryUsageDescription: "仅在您从系统相册导入项目后确认删除原文件时，才需要访问相册并删除您选中的项目。浏览与导入使用系统照片选择器，无需此权限。"
         NSPhotoLibraryAddUsageDescription: "本应用不会自动写入系统相册；仅在您通过系统分享面板主动保存内容时才会使用相册写入能力。"
+        NSFaceIDUsageDescription: "用于在您开启 Face ID 后验证身份，确认是您本人操作。"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.discreetvault.calculator

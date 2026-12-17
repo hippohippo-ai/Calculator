@@ -5,6 +5,7 @@ import Combine
 import CryptoKit
 import Photos
 import PhotosUI
+import LocalAuthentication
 
 /// Application coordinator: screen state, lock lifecycle, camera session ownership,
 /// imports, exports, password changes and cleanup.
@@ -24,6 +25,7 @@ final class AppModel: NSObject, ObservableObject {
     @Published var isCovered = false
     @Published private(set) var calculatorResetID = UUID()
     @Published private(set) var isDefaultGalleryPassword = true
+    @Published private(set) var isLegacyGalleryPassword = false
     @Published private(set) var isDefaultExportPassword = true
     @Published private(set) var importProgress: ImportProgressInfo?
     @Published private(set) var exportProgress: ExportProgressInfo?
@@ -48,6 +50,11 @@ final class AppModel: NSObject, ObservableObject {
 
     private var importTask: Task<Void, Never>?
     private var exportCancelled = false
+    private let passwordWorkQueue = DispatchQueue(label: "com.discreetvault.security.password", qos: .userInitiated)
+    /// Invalidates in-flight password checks and Face ID prompts after a lock or unlock.
+    private var unlockSessionID = UUID()
+    private var activeFaceIDRequestID: UUID?
+    private var activeFaceIDContext: LAContext?
     /// Changes on every unlock and hard lock. Async import callbacks from an older epoch
     /// are ignored so they can never update a new session's UI.
     private var vaultEpoch = UUID()
@@ -90,6 +97,7 @@ final class AppModel: NSObject, ObservableObject {
         } catch {
             // The export sheet surfaces a clear error if the export password is unavailable.
         }
+        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat()
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
 
         do {
@@ -150,29 +158,104 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Lock / unlock
 
-    /// Called from the calculator's `=` key with the pure-digit candidate. Returns true only
-    /// when the password is correct and the vault unlocked; wrong passwords return false
-    /// without revealing anything so the calculator performs a normal calculation.
-    func attemptUnlock(with candidate: String) -> Bool {
-        guard screen == .calculator else { return false }
+    /// Called from the calculator's `=` key with the typed sequence of digits/operators.
+    /// Password derivation runs off the main thread and never blocks the calculator. A wrong
+    /// candidate returns silently so the calculator simply shows its normal result. When the
+    /// password is correct and Face ID is enabled, Face ID must succeed before the vault
+    /// unlocks; when Face ID is off, the vault unlocks directly.
+    func attemptUnlock(with candidate: String) {
+        guard screen == .calculator, activeFaceIDRequestID == nil else { return }
+        let sessionID = unlockSessionID
+        let service = passwords
+        let workQueue = passwordWorkQueue
+        workQueue.async { [weak self] in
+            let outcome: Result<SymmetricKey, Error>
+            do {
+                outcome = .success(try service.unlockGalleryMasterKey(with: candidate))
+            } catch {
+                outcome = .failure(error)
+            }
+            DispatchQueue.main.async {
+                self?.handleUnlockPasswordOutcome(outcome, sessionID: sessionID)
+            }
+        }
+    }
 
-        let masterKey: SymmetricKey
-        do {
-            masterKey = try passwords.unlockGalleryMasterKey(with: candidate)
-        } catch {
-            return false
+    private func handleUnlockPasswordOutcome(_ outcome: Result<SymmetricKey, Error>, sessionID: UUID) {
+        guard screen == .calculator,
+              unlockSessionID == sessionID,
+              activeFaceIDRequestID == nil else { return }
+        switch outcome {
+        case .failure:
+            // Wrong format/password or keychain failure: stay on the calculator with no hint.
+            return
+        case .success(let masterKey):
+            if settings.faceIDEnabled {
+                beginFaceIDUnlock(with: masterKey, sessionID: sessionID)
+            } else {
+                finishGalleryUnlock(with: masterKey)
+            }
+        }
+    }
+
+    private func beginFaceIDUnlock(with masterKey: SymmetricKey, sessionID: UUID) {
+        // Face ID is enabled by the user, so a successful Face ID check is mandatory while
+        // Face ID is usable. A temporary lockout requires the device passcode first; if
+        // Face ID has been removed or disabled at the system level (which cannot be done
+        // without the device passcode), turn the option off instead of stranding the user
+        // outside the vault and Settings.
+        let status = FaceIDAuthenticator.supportStatus()
+        switch status {
+        case .available:
+            break
+        case .temporarilyLockedOut:
+            return
+        case .notEnrolled, .passcodeNotSet, .unsupported, .unavailable:
+            settings.faceIDEnabled = false
+            finishGalleryUnlock(with: masterKey)
+            return
         }
 
+        // The system Face ID sheet triggers resign-active; SystemUIGuard keeps the session
+        // alive for that sheet while the privacy shield still covers the app.
+        let requestID = UUID()
+        let context = FaceIDAuthenticator.makeUnlockContext()
+        activeFaceIDRequestID = requestID
+        activeFaceIDContext = context
+        let guardToken = SystemUIGuard.shared.begin()
+        context.evaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            localizedReason: FaceIDAuthenticator.unlockReason
+        ) { [weak self] success, _ in
+            DispatchQueue.main.async {
+                SystemUIGuard.shared.end(guardToken)
+                guard let self = self, self.activeFaceIDRequestID == requestID else { return }
+                self.activeFaceIDRequestID = nil
+                self.activeFaceIDContext = nil
+                guard success,
+                      self.screen == .calculator,
+                      self.unlockSessionID == sessionID else {
+                    return
+                }
+                self.finishGalleryUnlock(with: masterKey)
+            }
+        }
+    }
+
+    private func finishGalleryUnlock(with masterKey: SymmetricKey) {
+        guard screen == .calculator else { return }
         do {
             try repository.unlock(with: masterKey)
         } catch {
             // The password was correct but storage failed. Do not misreport it as a wrong
             // password; show a neutral storage error and leave the calculator usable.
             alert = AppAlert(title: "无法打开图库", message: error.localizedDescription)
-            return false
+            return
         }
 
+        unlockSessionID = UUID()
         isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword()
+        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat()
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
         vaultEpoch = UUID()
         let epoch = vaultEpoch
@@ -189,7 +272,46 @@ final class AppModel: NSObject, ObservableObject {
             guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
             self.repository.recoverPendingWorkingFiles()
         }
-        return true
+    }
+
+    /// Runs a one-time Face ID check before the Settings toggle is allowed to turn Face ID
+    /// on. The check is wrapped in SystemUIGuard so the system Face ID sheet does not
+    /// hard-lock the vault; the privacy shield still covers the app while it is shown.
+    func confirmFaceIDForEnabling(completion: @escaping (Bool) -> Void) {
+        guard screen == .vault, activeFaceIDRequestID == nil else {
+            completion(false)
+            return
+        }
+        guard FaceIDAuthenticator.supportStatus() == .available else {
+            completion(false)
+            return
+        }
+        let requestID = UUID()
+        let epoch = vaultEpoch
+        let context = FaceIDAuthenticator.makeUnlockContext()
+        activeFaceIDRequestID = requestID
+        activeFaceIDContext = context
+        let guardToken = SystemUIGuard.shared.begin()
+        context.evaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            localizedReason: FaceIDAuthenticator.unlockReason
+        ) { [weak self] success, _ in
+            DispatchQueue.main.async {
+                SystemUIGuard.shared.end(guardToken)
+                guard let self = self else {
+                    completion(false)
+                    return
+                }
+                guard self.activeFaceIDRequestID == requestID else {
+                    completion(false)
+                    return
+                }
+                self.activeFaceIDRequestID = nil
+                self.activeFaceIDContext = nil
+                let stillUnlocked = self.screen == .vault && self.vaultEpoch == epoch
+                completion(success && stillUnlocked)
+            }
+        }
     }
 
     // MARK: - Passwords
@@ -198,9 +320,33 @@ final class AppModel: NSObject, ObservableObject {
         try? passwords.currentExportPassword()
     }
 
+    /// Verifies the current gallery unlock password without touching the vault session.
+    /// Used by the password gate in front of the Settings screen. A stale result from a
+    /// previous vault session is always rejected.
+    func verifyGalleryPassword(_ password: String, completion: @escaping (Bool) -> Void) {
+        guard screen == .vault else {
+            completion(false)
+            return
+        }
+        let epoch = vaultEpoch
+        let service = passwords
+        let workQueue = passwordWorkQueue
+        workQueue.async { [weak self] in
+            let isValid = service.verifyGalleryPassword(password)
+            DispatchQueue.main.async {
+                guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else {
+                    completion(false)
+                    return
+                }
+                completion(isValid)
+            }
+        }
+    }
+
     func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
         try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword)
         isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword()
+        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat()
     }
 
     func changeExportPassword(oldPassword: String, newPassword: String) throws {
@@ -252,6 +398,10 @@ final class AppModel: NSObject, ObservableObject {
     /// recording in progress is safely encrypted rather than lost.
     private func hardLock() {
         SystemUIGuard.shared.cancelAll()
+        unlockSessionID = UUID()
+        activeFaceIDRequestID = nil
+        activeFaceIDContext?.invalidate()
+        activeFaceIDContext = nil
         UIApplication.shared.isIdleTimerDisabled = false
         volumeMonitor.deactivate()
 

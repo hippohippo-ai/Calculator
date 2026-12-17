@@ -2,19 +2,74 @@ import Foundation
 import CryptoKit
 
 enum PasswordPolicy {
-    static let galleryMinLength = 4
-    static let galleryMaxLength = 12
+    /// New gallery unlock format: exactly six characters made of digits and operators.
+    static let galleryLength = 6
+    /// Legacy vault envelopes (version 1) used 4–12 ASCII digits.
+    static let legacyGalleryMinLength = 4
+    static let legacyGalleryMaxLength = 12
     static let exportMinLength = 4
     static let exportMaxLength = 128
     static let kdfIterations: UInt32 = 150_000
 
     /// Factory defaults only. Personal passwords must never be hard-coded.
-    static let defaultGalleryPassword: String? = "0000"
+    static let galleryOperators = ["+", "−", "×", "÷"]
+    static let defaultGalleryPassword: String? = "000000"
+    static let legacyDefaultGalleryPassword: String? = "0000"
     static let defaultExportPassword: String? = "0000"
 
+    /// Bounds of any key sequence the calculator may offer to the unlock handler.
+    static let candidateMinLength = legacyGalleryMinLength
+    static let candidateMaxLength = legacyGalleryMaxLength
+
+    static func isAllowedGalleryCharacter(_ character: Character) -> Bool {
+        switch character {
+        case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+", "−", "×", "÷":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// New-format gallery password: exactly 6 characters, each a digit (0–9) or an
+    /// operator (+ − × ÷), in any combination.
     static func isValidGalleryPassword(_ password: String) -> Bool {
-        guard password.count >= galleryMinLength, password.count <= galleryMaxLength else { return false }
-        return password.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+        guard password.count == galleryLength else { return false }
+        return password.allSatisfy(isAllowedGalleryCharacter)
+    }
+
+    /// Legacy gallery password: 4–12 ASCII digits. Only accepted while a version-1
+    /// envelope still exists, so existing installs are never locked out.
+    static func isValidLegacyGalleryPassword(_ password: String) -> Bool {
+        let scalars = password.unicodeScalars
+        guard (legacyGalleryMinLength...legacyGalleryMaxLength).contains(scalars.count) else { return false }
+        return scalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+    }
+
+    /// Filters raw text down to canonical gallery-password characters and caps its length.
+    /// ASCII "-", "*" and "/" map to "−", "×" and "÷" so hardware keyboards and pasted
+    /// text work the same as the on-screen operator keys.
+    static func normalizeGalleryInput(_ raw: String, maxLength: Int) -> String {
+        guard maxLength > 0 else { return "" }
+        var result = ""
+        result.reserveCapacity(maxLength)
+        for character in raw {
+            let normalized: Character
+            switch character {
+            case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+":
+                normalized = character
+            case "-", "−":
+                normalized = "−"
+            case "*", "×":
+                normalized = "×"
+            case "/", "÷":
+                normalized = "÷"
+            default:
+                continue
+            }
+            if result.count >= maxLength { break }
+            result.append(normalized)
+        }
+        return result
     }
 
     static func isValidExportPassword(_ password: String) -> Bool {
@@ -29,6 +84,7 @@ enum PasswordPolicy {
 /// Envelope for the gallery unlock password. It stores no password and no plaintext master key:
 /// only salt, iteration count, a verifier and the AES-GCM wrapped vault master key.
 struct VaultKeyEnvelope: Codable, Equatable {
+    /// 1 = legacy 4–12 digit password format, 2 = six-character digits/operators format.
     var version: Int = 1
     var passwordSalt: Data
     var verifierSalt: Data
@@ -52,7 +108,7 @@ enum PasswordServiceError: LocalizedError, Equatable {
         case .incorrectPassword:
             return "原密码不正确。"
         case .invalidNewGalleryPassword:
-            return "图库解锁密码必须为 4–12 位纯数字。"
+            return "图库解锁密码必须为 6 位，由数字和运算符（+ − × ÷）组成。"
         case .invalidNewExportPassword:
             return "导出密码长度必须为 4–128 位，且不能包含换行或控制字符。"
         case .newPasswordMatchesOld:
@@ -76,11 +132,26 @@ final class PasswordService {
 
     // MARK: - Bootstrap
 
-    /// Creates the initial gallery envelope (default password 0000) when none exists.
-    /// Returns whether the gallery still uses the factory default password.
+    /// Creates the initial gallery envelope (default password 000000) when none exists.
+    /// A legacy default envelope (0000) is transparently re-wrapped to 000000 without
+    /// changing the vault master key. Returns whether the gallery still uses the factory
+    /// default password.
     @discardableResult
     func bootstrapGalleryIfNeeded() throws -> Bool {
         if let existing = try loadGalleryEnvelope() {
+            if existing.version < 2,
+               existing.isUsingDefaultPassword,
+               let defaultPassword = PasswordPolicy.defaultGalleryPassword,
+               let legacyPassword = PasswordPolicy.legacyDefaultGalleryPassword,
+               let legacyMasterKey = try? openMasterKey(envelope: existing, password: legacyPassword) {
+                let migrated = try makeEnvelope(
+                    password: defaultPassword,
+                    isUsingDefaultPassword: true,
+                    existingMasterKey: legacyMasterKey
+                )
+                try saveGalleryEnvelope(migrated)
+                return true
+            }
             return existing.isUsingDefaultPassword
         }
         guard let defaultPassword = PasswordPolicy.defaultGalleryPassword else {
@@ -106,16 +177,30 @@ final class PasswordService {
     /// Returns the unwrapped vault master key when the password is correct.
     /// Throws `.incorrectPassword` for any wrong candidate; callers must not expose the difference.
     func unlockGalleryMasterKey(with password: String) throws -> SymmetricKey {
-        guard PasswordPolicy.isValidGalleryPassword(password) else {
-            throw PasswordServiceError.incorrectPassword
-        }
         guard let envelope = try loadGalleryEnvelope() else {
             throw PasswordServiceError.notInitialized
+        }
+        guard isPasswordFormatValid(password, for: envelope) else {
+            throw PasswordServiceError.incorrectPassword
         }
         return try openMasterKey(envelope: envelope, password: password)
     }
 
-    /// Re-wraps the existing master key under a new password. Vault files are not re-encrypted.
+    /// Checks the current gallery unlock password without changing vault state or keys.
+    func verifyGalleryPassword(_ password: String) -> Bool {
+        do {
+            guard let envelope = try loadGalleryEnvelope(),
+                  isPasswordFormatValid(password, for: envelope) else { return false }
+            _ = try openMasterKey(envelope: envelope, password: password)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Re-wraps the existing master key under a new six-character password in the current
+    /// format. Vault files are not re-encrypted. Old legacy passwords are still accepted as
+    /// `oldPassword` so the envelope can be upgraded in place.
     func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
         guard let envelope = try loadGalleryEnvelope() else {
             throw PasswordServiceError.notInitialized
@@ -126,6 +211,9 @@ final class PasswordService {
         guard oldPassword != newPassword else {
             throw PasswordServiceError.newPasswordMatchesOld
         }
+        guard isPasswordFormatValid(oldPassword, for: envelope) else {
+            throw PasswordServiceError.incorrectPassword
+        }
         let masterKey = try openMasterKey(envelope: envelope, password: oldPassword)
         let newEnvelope = try makeEnvelope(
             password: newPassword,
@@ -133,6 +221,16 @@ final class PasswordService {
             existingMasterKey: masterKey
         )
         try saveGalleryEnvelope(newEnvelope)
+    }
+
+    /// True while the stored envelope still uses the legacy numeric-only password format.
+    func isUsingLegacyGalleryPasswordFormat() -> Bool {
+        do {
+            guard let envelope = try loadGalleryEnvelope() else { return false }
+            return envelope.version < 2
+        } catch {
+            return false
+        }
     }
 
     /// Reads the non-secret hint stored with the envelope: true only while the factory
@@ -216,10 +314,18 @@ final class PasswordService {
         }
     }
 
+    private func isPasswordFormatValid(_ password: String, for envelope: VaultKeyEnvelope) -> Bool {
+        if envelope.version >= 2 {
+            return PasswordPolicy.isValidGalleryPassword(password)
+        }
+        return PasswordPolicy.isValidLegacyGalleryPassword(password)
+    }
+
     private func makeEnvelope(
         password: String,
         isUsingDefaultPassword: Bool,
-        existingMasterKey: SymmetricKey? = nil
+        existingMasterKey: SymmetricKey? = nil,
+        version: Int = 2
     ) throws -> VaultKeyEnvelope {
         let passwordSalt = try VaultCrypto.randomBytes(count: 32)
         let verifierSalt = try VaultCrypto.randomBytes(count: 32)
@@ -239,7 +345,7 @@ final class PasswordService {
             throw PasswordServiceError.cryptoFailure(error.localizedDescription)
         }
         return VaultKeyEnvelope(
-            version: 1,
+            version: version,
             passwordSalt: passwordSalt,
             verifierSalt: verifierSalt,
             iterations: iterations,
