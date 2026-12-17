@@ -15,6 +15,8 @@ struct SecureMediaViewer: View {
 
     @State private var photoImage: UIImage?
     @State private var preparedVideoURL: URL?
+    @State private var preparedLiveURL: URL?
+    @State private var isLivePressing = false
     @State private var isLoading = true
     @State private var errorMessage: String?
 
@@ -45,7 +47,7 @@ struct SecureMediaViewer: View {
 
                     Spacer(minLength: 8)
 
-                    Text(item.originalName)
+                    Text(item.displayName)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.white.opacity(0.92))
                         .lineLimit(1)
@@ -97,11 +99,33 @@ struct SecureMediaViewer: View {
         }
     }
 
+    /// Live motion is only playable while the photo shows its unedited original; editing
+    /// keeps the original and its clip intact, so reverting restores Live playback.
+    private var livePlaybackEnabled: Bool {
+        item.isLivePhoto && !item.isEdited && preparedLiveURL != nil
+    }
+
     @ViewBuilder
     private var photoContent: some View {
         if let image = photoImage {
-            ZoomableImageView(image: image)
+            ZStack {
+                ZoomableImageView(
+                    image: image,
+                    onLongPressChanged: livePlaybackEnabled ? { pressing in
+                        isLivePressing = pressing
+                    } : nil
+                )
                 .ignoresSafeArea()
+
+                if isLivePressing, livePlaybackEnabled, let liveURL = preparedLiveURL {
+                    LiveClipPlayerView(url: liveURL)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                photoBadge
+            }
         } else if isLoading {
             loadingView(text: "正在解密图片…")
         } else {
@@ -112,6 +136,31 @@ struct SecureMediaViewer: View {
                 showsCloseButton: true
             )
         }
+    }
+
+    @ViewBuilder
+    private var photoBadge: some View {
+        if livePlaybackEnabled {
+            badgeLabel(icon: "livephoto", text: "LIVE · 长按播放")
+        } else if item.isEdited {
+            badgeLabel(icon: "crop.rotate", text: "已编辑 · 显示修改后的版本")
+        }
+    }
+
+    private func badgeLabel(icon: String, text: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+            Text(text)
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.55))
+        .clipShape(Capsule())
+        .padding(.leading, 16)
+        .padding(.bottom, 26)
     }
 
     @ViewBuilder
@@ -190,6 +239,21 @@ struct SecureMediaViewer: View {
                 errorMessage = "图片解密失败或文件已损坏。"
             }
             isLoading = false
+            if image != nil, item.isLivePhoto, !item.isEdited, let liveName = item.liveVideoFileName {
+                do {
+                    let url = try await repository.prepareAuxiliaryViewerFileAsync(
+                        encryptedFileName: liveName,
+                        originalName: "\(item.displayName)_Live.mp4"
+                    )
+                    guard !Task.isCancelled else {
+                        repository.removeViewerFile(at: url)
+                        return
+                    }
+                    preparedLiveURL = url
+                } catch {
+                    // Live motion is optional; keep showing the still photo.
+                }
+            }
         case .video:
             do {
                 let url = try await repository.prepareViewerFileAsync(for: item)
@@ -211,10 +275,64 @@ struct SecureMediaViewer: View {
     }
 
     private func cleanup() {
+        isLivePressing = false
         if let url = preparedVideoURL {
             repository.removeViewerFile(at: url)
             preparedVideoURL = nil
         }
+        if let url = preparedLiveURL {
+            repository.removeViewerFile(at: url)
+            preparedLiveURL = nil
+        }
+    }
+}
+
+/// Plays a decrypted Live companion clip while the user holds their finger on the photo.
+/// The player is paused and released as soon as the view is removed.
+struct LiveClipPlayerView: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> LiveClipPlayerUIView {
+        LiveClipPlayerUIView(url: url)
+    }
+
+    func updateUIView(_ uiView: LiveClipPlayerUIView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: LiveClipPlayerUIView, coordinator: ()) {
+        uiView.stop()
+    }
+}
+
+final class LiveClipPlayerUIView: UIView {
+    private let player: AVPlayer
+    private let playerLayer: AVPlayerLayer
+
+    init(url: URL) {
+        let player = AVPlayer(url: url)
+        player.isMuted = true
+        player.actionAtItemEnd = .pause
+        let playerLayer = AVPlayerLayer(player: player)
+        playerLayer.videoGravity = .resizeAspectFill
+        self.player = player
+        self.playerLayer = playerLayer
+        super.init(frame: .zero)
+        backgroundColor = .black
+        layer.addSublayer(playerLayer)
+        player.play()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
+    }
+
+    func stop() {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 }
 

@@ -10,6 +10,8 @@ final class SettingsStore: ObservableObject {
         static let videoCodec = "settings.camera.videoCodec.v1"
         static let photoFormat = "settings.camera.photoFormat.v1"
         static let photoQuality = "settings.camera.photoQuality.v1"
+        static let livePhotoEnabled = "settings.camera.livePhotoEnabled.v1"
+        static let proRAWEnabled = "settings.camera.proRAWEnabled.v1"
         static let recordAudio = "settings.camera.recordAudio.v1"
         static let hapticsEnabled = "settings.camera.hapticsEnabled.v1"
         static let indicatorEnabled = "settings.camera.indicatorEnabled.v1"
@@ -37,6 +39,28 @@ final class SettingsStore: ObservableObject {
                 photoQuality = clamped
             }
             defaults.set(photoQuality, forKey: Keys.photoQuality)
+        }
+    }
+
+    /// Live-style capture: each photo also saves a short silent companion clip.
+    /// Mutually exclusive with `proRAWEnabled`.
+    @Published var livePhotoEnabled: Bool {
+        didSet {
+            defaults.set(livePhotoEnabled, forKey: Keys.livePhotoEnabled)
+            if livePhotoEnabled && proRAWEnabled {
+                proRAWEnabled = false
+            }
+        }
+    }
+
+    /// Pro RAW mode: photos are saved as lossless TIFF masters.
+    /// Mutually exclusive with `livePhotoEnabled`.
+    @Published var proRAWEnabled: Bool {
+        didSet {
+            defaults.set(proRAWEnabled, forKey: Keys.proRAWEnabled)
+            if proRAWEnabled && livePhotoEnabled {
+                livePhotoEnabled = false
+            }
         }
     }
 
@@ -76,6 +100,15 @@ final class SettingsStore: ObservableObject {
         let recordAudio = defaults.object(forKey: Keys.recordAudio) == nil
             ? false
             : defaults.bool(forKey: Keys.recordAudio)
+        let storedLive = defaults.object(forKey: Keys.livePhotoEnabled) == nil
+            ? false
+            : defaults.bool(forKey: Keys.livePhotoEnabled)
+        let storedProRAW = defaults.object(forKey: Keys.proRAWEnabled) == nil
+            ? false
+            : defaults.bool(forKey: Keys.proRAWEnabled)
+        // Live and Pro RAW are mutually exclusive; repair any legacy state that has both on.
+        let livePhoto = storedLive
+        let proRAW = livePhoto ? false : storedProRAW
 
         let storedLensNames = defaults.stringArray(forKey: Keys.selectedLenses) ?? []
         let storedLenses = CameraLens.allCases.filter { storedLensNames.contains($0.rawValue) }
@@ -85,6 +118,8 @@ final class SettingsStore: ObservableObject {
         self.videoCodec = codec
         self.photoFormat = photoFormat
         self.photoQuality = min(max(storedQuality, 0.4), 1.0)
+        self.livePhotoEnabled = livePhoto
+        self.proRAWEnabled = proRAW
         self.recordAudio = recordAudio
         self.hapticsEnabled = haptics
         self.indicatorEnabled = indicator
@@ -97,6 +132,8 @@ final class SettingsStore: ObservableObject {
             codec: videoCodec,
             photoFormat: photoFormat,
             photoQuality: photoQuality,
+            livePhotoEnabled: livePhotoEnabled,
+            proRAWEnabled: proRAWEnabled,
             recordAudio: recordAudio,
             hapticsEnabled: hapticsEnabled,
             indicatorEnabled: indicatorEnabled

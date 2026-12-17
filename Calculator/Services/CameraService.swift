@@ -398,6 +398,10 @@ final class CameraService: ObservableObject {
 
             // Finish any recording so files are flushed and delivered to the vault.
             stopRecordingInternal(triggerHaptic: false)
+            // Flush in-flight Live companion clips so their pending photos can finish.
+            for processor in processors {
+                processor.finishLiveCaptureForTeardown()
+            }
 
             if buildInFlight {
                 // `handleBuildResult` will discard the unstarted session and mark it stopped.
@@ -522,14 +526,25 @@ final class CameraService: ObservableObject {
         var successCount = 0
         var lastFailure: CameraError?
 
+        let usesLiveClip = config.livePhotoEnabled && !config.proRAWEnabled
         for processor in currentProcessors {
             fileSerial += 1
             let base = FileNames.cameraBaseName(mediaType: .photo, lens: processor.lens, sequence: fileSerial, date: now)
-            let outputURL = paths.cameraWorkDirectory.appendingPathComponent("\(base).\(config.photoFormat.fileExtension)")
+            let outputURL = paths.cameraWorkDirectory.appendingPathComponent("\(base).\(config.photoFileExtension)")
+            let liveClipURL = usesLiveClip
+                ? paths.cameraWorkDirectory.appendingPathComponent("\(base)_Live.mp4")
+                : nil
             // Count from request until encoding + delivery has finished so teardown never
             // completes while a photo is still being written.
             pendingSaveCount += 1
-            processor.capturePhoto(to: outputURL, format: config.photoFormat, quality: config.photoQuality) { [weak self] result in
+            processor.capturePhoto(
+                to: outputURL,
+                format: config.photoFormat,
+                quality: config.photoQuality,
+                lossless: config.proRAWEnabled,
+                liveClipURL: liveClipURL,
+                codec: config.codec
+            ) { [weak self] result in
                 guard let self = self else { return }
                 switch result {
                 case .success(let pending):
@@ -657,6 +672,9 @@ final class CameraService: ObservableObject {
                 guard let self = self else { return }
                 if success {
                     try? FileManager.default.removeItem(at: pending.fileURL)
+                    if let liveClipURL = pending.liveClipURL {
+                        try? FileManager.default.removeItem(at: liveClipURL)
+                    }
                 }
                 // On failure the raw file stays in `.work/camera` for recovery after next unlock.
                 self.finishPendingSave()

@@ -137,15 +137,25 @@ final class VaultRepository: ObservableObject {
                 includingPropertiesForKeys: nil,
                 options: []
             ) else { return }
+            let photoExtensions: Set<String> = ["heic", "jpg", "jpeg", "tiff", "tif", "png"]
+            var handledPaths = Set<String>()
             for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard !handledPaths.contains(url.path) else { continue }
                 var isDirectory: ObjCBool = false
                 guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
                 let ext = url.pathExtension.lowercased()
                 let mediaKind: VaultMediaKind
+                var liveVideoURL: URL?
                 if ["mp4", "mov", "m4v"].contains(ext) {
                     mediaKind = .video
-                } else if ["heic", "jpg", "jpeg"].contains(ext) {
+                } else if photoExtensions.contains(ext) {
                     mediaKind = .photo
+                    // Pair a photo with its Live companion clip when both survived.
+                    let liveStem = url.deletingPathExtension().lastPathComponent + "_Live"
+                    let liveURL = url.deletingLastPathComponent().appendingPathComponent("\(liveStem).mp4")
+                    if fm.fileExists(atPath: liveURL.path) {
+                        liveVideoURL = liveURL
+                    }
                 } else {
                     continue
                 }
@@ -160,9 +170,14 @@ final class VaultRepository: ObservableObject {
                         source: .camera,
                         folderID: nil,
                         lensTag: lens?.shortTag,
-                        recordedAt: Date()
+                        recordedAt: Date(),
+                        liveVideoURL: liveVideoURL
                     )
                     try? fm.removeItem(at: url)
+                    if let liveVideoURL = liveVideoURL {
+                        try? fm.removeItem(at: liveVideoURL)
+                        handledPaths.insert(liveVideoURL.path)
+                    }
                 } catch {
                     // Data Protection may still block access. Retry on the next unlock.
                 }
@@ -180,6 +195,7 @@ final class VaultRepository: ObservableObject {
         folderID: UUID? = nil,
         lensTag: String? = nil,
         recordedAt: Date = Date(),
+        liveVideoURL: URL? = nil,
         completion: @escaping (Result<VaultItem, Error>) -> Void
     ) {
         workerQueue.async { [weak self] in
@@ -196,7 +212,8 @@ final class VaultRepository: ObservableObject {
                     source: source,
                     folderID: folderID,
                     lensTag: lensTag,
-                    recordedAt: recordedAt
+                    recordedAt: recordedAt,
+                    liveVideoURL: liveVideoURL
                 )
                 result = .success(item)
             } catch {
@@ -340,7 +357,7 @@ final class VaultRepository: ObservableObject {
         workerQueue.async { [weak self] in
             var image: UIImage?
             if let self = self, let key = self.masterKey {
-                let url = self.paths.filesDirectory.appendingPathComponent(item.encryptedFileName)
+                let url = self.paths.filesDirectory.appendingPathComponent(item.displayedFileName)
                 if let plaintext = try? VaultCrypto.decryptToData(at: url, using: key) {
                     image = UIImage(data: plaintext)
                 }
@@ -360,7 +377,7 @@ final class VaultRepository: ObservableObject {
     /// Decrypts any item into a `.complete`-protected file under `tmp/viewer`.
     /// The caller (or `removeViewerFile` / lock cleanup) must delete it as soon as possible.
     func prepareViewerFile(for item: VaultItem, completion: @escaping (Result<URL, Error>) -> Void) {
-        let safeName = FileNames.sanitizedFileName(item.originalName, fallback: "preview.bin")
+        let safeName = FileNames.sanitizedFileName(item.displayName, fallback: "preview.bin")
         let target = paths.viewerTempDirectory.appendingPathComponent("\(UUID().uuidString)_\(safeName)")
         workerQueue.async { [weak self] in
             let result: Result<URL, Error>
@@ -369,7 +386,7 @@ final class VaultRepository: ObservableObject {
                     throw VaultRepositoryError.locked
                 }
                 try SecureFileStore.createDirectory(at: self.paths.viewerTempDirectory)
-                let source = self.paths.filesDirectory.appendingPathComponent(item.encryptedFileName)
+                let source = self.paths.filesDirectory.appendingPathComponent(item.displayedFileName)
                 try VaultCrypto.decryptFile(at: source, to: target, using: key)
                 result = .success(target)
             } catch {
@@ -388,6 +405,31 @@ final class VaultRepository: ObservableObject {
         }
     }
 
+    /// Decrypts an auxiliary blob (for example a Live companion clip) into a protected
+    /// temporary file under `tmp/viewer`. The caller must remove it with `removeViewerFile`.
+    func prepareAuxiliaryViewerFileAsync(encryptedFileName: String, originalName: String) async throws -> URL {
+        let safeName = FileNames.sanitizedFileName(originalName, fallback: "preview.bin")
+        let target = paths.viewerTempDirectory.appendingPathComponent("\(UUID().uuidString)_\(safeName)")
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            workerQueue.async { [weak self] in
+                let result: Result<URL, Error>
+                do {
+                    guard let self = self, let key = self.masterKey else {
+                        throw VaultRepositoryError.locked
+                    }
+                    try SecureFileStore.createDirectory(at: self.paths.viewerTempDirectory)
+                    let source = self.paths.filesDirectory.appendingPathComponent(encryptedFileName)
+                    try VaultCrypto.decryptFile(at: source, to: target, using: key)
+                    result = .success(target)
+                } catch {
+                    try? FileManager.default.removeItem(at: target)
+                    result = .failure(error)
+                }
+                DispatchQueue.main.async { continuation.resume(with: result) }
+            }
+        }
+    }
+
     func removeViewerFile(at url: URL) {
         guard VaultPaths.isInside(url, directory: paths.viewerTempDirectory) else { return }
         workerQueue.async {
@@ -396,14 +438,77 @@ final class VaultRepository: ObservableObject {
     }
 
     /// Called by the exporter from its own worker queue. Synchronous with the repository
-    /// queue so it never observes a partially committed index or a cleared key.
-    func decryptItem(_ item: VaultItem, to destinationURL: URL) throws {
+    /// queue so it never observes a partially committed index or a cleared key. Without an
+    /// override this decrypts the displayed version (edited copy when present).
+    func decryptItem(_ item: VaultItem, encryptedFileName: String? = nil, to destinationURL: URL) throws {
         try syncOnWorker {
             guard let key = self.masterKey else {
                 throw VaultRepositoryError.locked
             }
-            let source = self.paths.filesDirectory.appendingPathComponent(item.encryptedFileName)
+            let fileName = encryptedFileName ?? item.displayedFileName
+            let source = self.paths.filesDirectory.appendingPathComponent(fileName)
             try VaultCrypto.decryptFile(at: source, to: destinationURL, using: key)
+        }
+    }
+
+    // MARK: - Photo editing (non-destructive)
+
+    /// Saves an edited (cropped/rotated) copy of a photo as a new encrypted blob. The
+    /// original encrypted blob is never modified; the edited copy becomes the displayed version.
+    func saveEditedPhoto(
+        itemID: UUID,
+        imageData: Data,
+        fileExtension: String,
+        completion: @escaping (Result<VaultItem, Error>) -> Void
+    ) {
+        workerQueue.async { [weak self] in
+            let result: Result<VaultItem, Error>
+            do {
+                guard let self = self, let key = self.masterKey, let workingIndex = self.index else {
+                    throw VaultRepositoryError.locked
+                }
+                guard let existing = workingIndex.items.first(where: { $0.id == itemID }) else {
+                    throw VaultRepositoryError.itemNotFound
+                }
+                guard existing.mediaKind == .photo else {
+                    throw VaultRepositoryError.storageFailure("只有照片支持编辑。")
+                }
+                guard !imageData.isEmpty else {
+                    throw VaultRepositoryError.storageFailure("编辑后的图片数据为空。")
+                }
+                result = .success(try self.saveEditedPhotoLocked(
+                    existing: existing,
+                    imageData: imageData,
+                    fileExtension: fileExtension,
+                    key: key
+                ))
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Reverts a photo to its original version by deleting the encrypted edited copy.
+    func revertEditedPhoto(itemID: UUID, completion: @escaping (Result<VaultItem, Error>) -> Void) {
+        workerQueue.async { [weak self] in
+            let result: Result<VaultItem, Error>
+            do {
+                guard let self = self, let key = self.masterKey, let workingIndex = self.index else {
+                    throw VaultRepositoryError.locked
+                }
+                guard let existing = workingIndex.items.first(where: { $0.id == itemID }) else {
+                    throw VaultRepositoryError.itemNotFound
+                }
+                if existing.editedFileName == nil {
+                    result = .success(existing)
+                } else {
+                    result = .success(try self.revertEditedPhotoLocked(existing: existing, key: key))
+                }
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
@@ -547,7 +652,8 @@ final class VaultRepository: ObservableObject {
         source: VaultItemSource,
         folderID: UUID?,
         lensTag: String?,
-        recordedAt: Date
+        recordedAt: Date,
+        liveVideoURL: URL? = nil
     ) throws -> VaultItem {
         guard let key = masterKey, var workingIndex = index else {
             throw VaultRepositoryError.locked
@@ -567,6 +673,22 @@ final class VaultRepository: ObservableObject {
         } catch {
             try? fm.removeItem(at: encryptedURL)
             throw VaultRepositoryError.storageFailure("加密“\(safeName)”失败：\(error.localizedDescription)")
+        }
+
+        // The silent Live companion clip is optional: if it fails to encrypt, the photo
+        // is still imported normally.
+        var liveVideoName: String?
+        var liveVideoBlobURL: URL?
+        if let liveVideoURL = liveVideoURL, fm.fileExists(atPath: liveVideoURL.path) {
+            let candidateName = "\(UUID().uuidString).vlt"
+            let candidateURL = paths.filesDirectory.appendingPathComponent(candidateName)
+            do {
+                try VaultCrypto.encryptFile(at: liveVideoURL, to: candidateURL, using: key)
+                liveVideoName = candidateName
+                liveVideoBlobURL = candidateURL
+            } catch {
+                try? fm.removeItem(at: candidateURL)
+            }
         }
 
         var thumbnailName: String?
@@ -592,7 +714,8 @@ final class VaultRepository: ObservableObject {
             lensTag: lensTag,
             durationSeconds: nil,
             pixelWidth: nil,
-            pixelHeight: nil
+            pixelHeight: nil,
+            liveVideoFileName: liveVideoName
         )
         workingIndex.items.append(item)
         index = workingIndex
@@ -602,6 +725,9 @@ final class VaultRepository: ObservableObject {
             workingIndex.items.removeAll { $0.id == itemID }
             index = workingIndex
             try? fm.removeItem(at: encryptedURL)
+            if let liveVideoBlobURL = liveVideoBlobURL {
+                try? fm.removeItem(at: liveVideoBlobURL)
+            }
             if let thumbnailName = thumbnailName {
                 try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
             }
@@ -609,6 +735,136 @@ final class VaultRepository: ObservableObject {
         }
         publishLocked()
         return item
+    }
+
+    private func saveEditedPhotoLocked(
+        existing: VaultItem,
+        imageData: Data,
+        fileExtension: String,
+        key: SymmetricKey
+    ) throws -> VaultItem {
+        guard var workingIndex = index else { throw VaultRepositoryError.locked }
+        guard let position = workingIndex.items.firstIndex(where: { $0.id == existing.id }) else {
+            throw VaultRepositoryError.itemNotFound
+        }
+        let fm = FileManager.default
+        let normalizedExtension = fileExtension.isEmpty ? "jpg" : fileExtension
+        try SecureFileStore.createDirectory(at: paths.stagingDirectory)
+        let stagingURL = paths.stagingDirectory.appendingPathComponent("edit-\(UUID().uuidString).\(normalizedExtension)")
+        let newBlobName = "\(UUID().uuidString).vlt"
+        let newBlobURL = paths.filesDirectory.appendingPathComponent(newBlobName)
+        var createdThumbURL: URL?
+
+        do {
+            try SecureFileStore.writeProtected(imageData, to: stagingURL)
+            try VaultCrypto.encryptFile(at: stagingURL, to: newBlobURL, using: key)
+            let thumbName = makeEncryptedThumbnailLocked(for: stagingURL, mediaKind: .photo, key: key)
+            if let thumbName = thumbName {
+                createdThumbURL = paths.thumbnailsDirectory.appendingPathComponent(thumbName)
+            }
+
+            var updated = existing
+            updated.editedFileName = newBlobName
+            updated.editedFileExtension = normalizedExtension
+            updated.thumbnailFileName = thumbName
+            workingIndex.items[position] = updated
+            index = workingIndex
+            do {
+                try saveIndexLocked()
+            } catch {
+                workingIndex.items[position] = existing
+                index = workingIndex
+                throw error
+            }
+
+            try? fm.removeItem(at: stagingURL)
+            if let oldEditedName = existing.editedFileName {
+                try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(oldEditedName))
+            }
+            if let oldThumbName = existing.thumbnailFileName, oldThumbName != thumbName {
+                try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(oldThumbName))
+            }
+            thumbnailCache.removeObject(forKey: existing.id.uuidString as NSString)
+            publishLocked()
+            return updated
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            try? fm.removeItem(at: newBlobURL)
+            if let createdThumbURL = createdThumbURL,
+               createdThumbURL.lastPathComponent != existing.thumbnailFileName {
+                try? fm.removeItem(at: createdThumbURL)
+            }
+            throw error
+        }
+    }
+
+    private func revertEditedPhotoLocked(existing: VaultItem, key: SymmetricKey) throws -> VaultItem {
+        guard var workingIndex = index else { throw VaultRepositoryError.locked }
+        guard let position = workingIndex.items.firstIndex(where: { $0.id == existing.id }) else {
+            throw VaultRepositoryError.itemNotFound
+        }
+        guard let oldEditedName = existing.editedFileName else { return existing }
+        let fm = FileManager.default
+        try SecureFileStore.createDirectory(at: paths.stagingDirectory)
+        let originalURL = paths.filesDirectory.appendingPathComponent(existing.encryptedFileName)
+        let originalExtension = (existing.originalName as NSString).pathExtension
+        let stagingExtension = originalExtension.isEmpty ? "jpg" : originalExtension
+        let stagingURL = paths.stagingDirectory.appendingPathComponent("revert-\(UUID().uuidString).\(stagingExtension)")
+        var createdThumbURL: URL?
+
+        do {
+            try VaultCrypto.decryptFile(at: originalURL, to: stagingURL, using: key)
+            let thumbName = makeEncryptedThumbnailLocked(for: stagingURL, mediaKind: .photo, key: key)
+            if let thumbName = thumbName {
+                createdThumbURL = paths.thumbnailsDirectory.appendingPathComponent(thumbName)
+            }
+
+            var updated = existing
+            updated.editedFileName = nil
+            updated.editedFileExtension = nil
+            updated.thumbnailFileName = thumbName
+            workingIndex.items[position] = updated
+            index = workingIndex
+            do {
+                try saveIndexLocked()
+            } catch {
+                workingIndex.items[position] = existing
+                index = workingIndex
+                throw error
+            }
+
+            try? fm.removeItem(at: stagingURL)
+            try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(oldEditedName))
+            if let oldThumbName = existing.thumbnailFileName, oldThumbName != thumbName {
+                try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(oldThumbName))
+            }
+            thumbnailCache.removeObject(forKey: existing.id.uuidString as NSString)
+            publishLocked()
+            return updated
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            if let createdThumbURL = createdThumbURL,
+               createdThumbURL.lastPathComponent != existing.thumbnailFileName {
+                try? fm.removeItem(at: createdThumbURL)
+            }
+            throw error
+        }
+    }
+
+    /// Removes every encrypted blob owned by an item (original, edited copy, Live clip,
+    /// thumbnail). Used after an index commit when deleting items or whole folders.
+    private func removeItemBlobsLocked(_ item: VaultItem) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(item.encryptedFileName))
+        if let editedName = item.editedFileName {
+            try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(editedName))
+        }
+        if let liveName = item.liveVideoFileName {
+            try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(liveName))
+        }
+        if let thumbnailName = item.thumbnailFileName {
+            try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
+        }
     }
 
     private func makeEncryptedThumbnailLocked(
@@ -702,12 +958,8 @@ final class VaultRepository: ObservableObject {
         }
         // Remove encrypted blobs after the index commit. Orphaned encrypted blobs are
         // inaccessible, and failures here must not break deletion of the folder record.
-        let fm = FileManager.default
         for item in removedItems {
-            try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(item.encryptedFileName))
-            if let thumbnailName = item.thumbnailFileName {
-                try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
-            }
+            removeItemBlobsLocked(item)
         }
         publishLocked()
     }
@@ -756,12 +1008,8 @@ final class VaultRepository: ObservableObject {
             index = previousIndex
             throw error
         }
-        let fm = FileManager.default
         for item in removedItems {
-            try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(item.encryptedFileName))
-            if let thumbnailName = item.thumbnailFileName {
-                try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
-            }
+            removeItemBlobsLocked(item)
         }
         publishLocked()
     }

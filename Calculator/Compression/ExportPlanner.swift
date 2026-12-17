@@ -34,10 +34,27 @@ enum ExportPlanner {
         struct RawEntry {
             let rawPath: String
             let item: VaultItem
+            let encryptedFileNameOverride: String?
         }
 
         var rawEntries: [RawEntry] = []
         let categoryPrefix = category.archiveFolderName
+
+        /// Adds the item's displayed version (edited copy when present, otherwise the
+        /// original) and, for an unedited Live photo, its silent companion clip.
+        func appendItem(_ item: VaultItem, folderName: String?) {
+            let directory = folderName.map { "\(categoryPrefix)/\($0)" } ?? categoryPrefix
+            let fileName = archiveComponent(item.displayName, fallback: "文件")
+            rawEntries.append(RawEntry(rawPath: "\(directory)/\(fileName)", item: item, encryptedFileNameOverride: nil))
+            if let liveName = item.liveVideoFileName, !item.isEdited {
+                let stem = (fileName as NSString).deletingPathExtension
+                rawEntries.append(RawEntry(
+                    rawPath: "\(directory)/\(stem)_Live.mp4",
+                    item: item,
+                    encryptedFileNameOverride: liveName
+                ))
+            }
+        }
 
         // 1. Entire folders (include every item in the folder).
         for folder in selectedFolders.sorted(by: { $0.createdAt < $1.createdAt }) {
@@ -46,8 +63,7 @@ enum ExportPlanner {
                 .filter { $0.folderID == folder.id }
                 .sorted { $0.createdAt < $1.createdAt }
             for item in members {
-                let fileName = archiveComponent(item.originalName, fallback: "文件")
-                rawEntries.append(RawEntry(rawPath: "\(categoryPrefix)/\(folderName)/\(fileName)", item: item))
+                appendItem(item, folderName: folderName)
             }
         }
 
@@ -56,11 +72,10 @@ enum ExportPlanner {
             if selectedFolderIDSet.contains(item.folderID) {
                 continue // Already included through its selected folder. Do not duplicate.
             }
-            let fileName = archiveComponent(item.originalName, fallback: "文件")
             if item.folderID != hiddenFolderID, let folderName = folderArchiveNames[item.folderID] {
-                rawEntries.append(RawEntry(rawPath: "\(categoryPrefix)/\(folderName)/\(fileName)", item: item))
+                appendItem(item, folderName: folderName)
             } else {
-                rawEntries.append(RawEntry(rawPath: "\(categoryPrefix)/\(fileName)", item: item))
+                appendItem(item, folderName: nil)
             }
         }
 
@@ -68,7 +83,11 @@ enum ExportPlanner {
         var files: [ExportFileEntry] = []
         for entry in rawEntries {
             let uniquePath = uniquifiedPath(entry.rawPath, used: &usedPaths)
-            files.append(ExportFileEntry(item: entry.item, archivePath: uniquePath))
+            files.append(ExportFileEntry(
+                item: entry.item,
+                archivePath: uniquePath,
+                encryptedFileNameOverride: entry.encryptedFileNameOverride
+            ))
         }
 
         var emptyDirectories: [String] = []

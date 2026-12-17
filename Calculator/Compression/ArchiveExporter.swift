@@ -1,6 +1,6 @@
 import Foundation
 
-typealias ExportItemDecryptor = (VaultItem, URL) throws -> Void
+typealias ExportItemDecryptor = (VaultItem, String?, URL) throws -> Void
 
 enum ArchiveExportError: LocalizedError {
     case emptyPlan
@@ -156,12 +156,13 @@ final class ArchiveExporter {
                     }
                     try SecureFileStore.createDirectory(at: fileURL.deletingLastPathComponent())
                     do {
-                        try decryptItem(entry.item, fileURL)
+                        try decryptItem(entry.item, entry.encryptedFileNameOverride, fileURL)
                     } catch {
                         if self.isCancelled(sessionID: sessionID) {
                             throw ArchiveExportError.cancelled
                         }
-                        throw ArchiveExportError.filesystem("解密“\(entry.item.originalName)”失败：\(error.localizedDescription)")
+                        let failedName = (entry.archivePath as NSString).lastPathComponent
+                        throw ArchiveExportError.filesystem("解密“\(failedName)”失败：\(error.localizedDescription)")
                     }
                     let fraction = totalFiles > 0
                         ? 0.03 + 0.32 * Double(index + 1) / Double(totalFiles)

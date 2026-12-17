@@ -86,7 +86,7 @@ struct SettingsView: View {
                 } header: {
                     Text("存储与隐私")
                 } footer: {
-                    Text("所有拍摄与导入的文件、缩略图及索引均以密文保存于应用沙盒，不出现在“文件”App 或“照片”App 中。导出时解密的临时文件与压缩包会在分享面板关闭后立即清除。")
+                    Text("所有拍摄与导入的文件、缩略图及索引均以密文保存于应用沙盒，不出现在“文件”App 或“照片”App 中；照片的原图、编辑后的版本与实况短片全部加密保存。导出时解密的临时文件与压缩包会在分享面板关闭后立即清除。")
                 }
             }
             .listStyle(.insetGrouped)
@@ -114,7 +114,15 @@ struct SettingsView: View {
         }
         let codec = settings.videoCodec == .hevc ? "HEVC" : "H.264"
         let audio = settings.recordAudio ? "开" : "关"
-        return "\(lensText) · \(settings.videoResolution.shortTitle) \(codec) · 照片 \(settings.photoFormat.title) · 录音\(audio)"
+        let photoText: String
+        if settings.proRAWEnabled {
+            photoText = "Pro RAW（无损 TIFF）"
+        } else if settings.livePhotoEnabled {
+            photoText = "Live + \(settings.photoFormat.title)"
+        } else {
+            photoText = settings.photoFormat.title
+        }
+        return "\(lensText) · \(settings.videoResolution.shortTitle) \(codec) · 照片 \(photoText) · 录音\(audio)"
     }
 
     private func settingsRow(icon: String, color: Color, title: String, subtitle: String) -> some View {

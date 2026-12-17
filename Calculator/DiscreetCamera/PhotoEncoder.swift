@@ -5,11 +5,12 @@ import UIKit
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Converts a single video frame into a HEIC or JPEG file.
+/// Converts a single video frame into a HEIC, JPEG or lossless TIFF file.
 ///
 /// `AVCapturePhotoOutput` is intentionally never used: frames come from
 /// `AVCaptureVideoDataOutput` → `CVPixelBuffer` → `CIImage` → `CGImage` → image destination,
-/// which is completely silent on every regional iPhone model.
+/// which is completely silent on every regional iPhone model. Pro RAW mode (`lossless`)
+/// writes a lossless TIFF instead of a system Apple ProRAW DNG.
 enum PhotoEncoder {
     private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
 
@@ -17,6 +18,7 @@ enum PhotoEncoder {
         from pixelBuffer: CVPixelBuffer,
         format: PhotoFormat,
         quality: Double,
+        lossless: Bool = false,
         to destinationURL: URL,
         completion: @escaping (Result<URL, CameraError>) -> Void
     ) {
@@ -32,7 +34,11 @@ enum PhotoEncoder {
                 guard let cgImage = sharedContext.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: colorSpace) else {
                     throw CameraError.photoFailed
                 }
-                try encode(cgImage: cgImage, format: format, quality: clampedQuality, to: destinationURL)
+                if lossless {
+                    try encodeLossless(cgImage: cgImage, to: destinationURL)
+                } else {
+                    try encode(cgImage: cgImage, format: format, quality: clampedQuality, to: destinationURL)
+                }
                 try SecureFileStore.setCompleteProtection(at: destinationURL)
                 result = .success(destinationURL)
             } catch let error as CameraError {
@@ -63,6 +69,19 @@ enum PhotoEncoder {
         CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw CameraError.writeFailed("图片编码失败。")
+        }
+    }
+
+    /// Writes a lossless TIFF (Pro RAW mode). ImageIO's TIFF writer uses lossless
+    /// compression and never applies the lossy HEIC/JPEG quantizer.
+    private static func encodeLossless(cgImage: CGImage, to url: URL) throws {
+        let uti = UTType.tiff.identifier as CFString
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else {
+            throw CameraError.writeFailed("无法创建无损图片输出文件。")
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw CameraError.writeFailed("无损图片编码失败。")
         }
     }
 }

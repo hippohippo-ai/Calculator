@@ -86,6 +86,12 @@ struct VaultItem: Identifiable, Codable, Hashable {
     let mediaKind: VaultMediaKind
     /// Random UUID file name (with `.vlt` suffix) inside `.VaultData/files/`.
     let encryptedFileName: String
+    /// Optional encrypted edited copy (`.vlt`) of a photo. The original blob is never modified.
+    var editedFileName: String?
+    /// File extension of the edited copy (e.g. `jpg` or `tiff`).
+    var editedFileExtension: String?
+    /// Optional encrypted silent Live companion clip (`.vlt`) captured with the photo.
+    var liveVideoFileName: String?
     /// Random UUID file name (with `.vltthumb` suffix) inside `.VaultData/thumbnails/`.
     var thumbnailFileName: String?
     var folderID: UUID
@@ -111,13 +117,19 @@ struct VaultItem: Identifiable, Codable, Hashable {
         lensTag: String? = nil,
         durationSeconds: Double? = nil,
         pixelWidth: Int? = nil,
-        pixelHeight: Int? = nil
+        pixelHeight: Int? = nil,
+        editedFileName: String? = nil,
+        editedFileExtension: String? = nil,
+        liveVideoFileName: String? = nil
     ) {
         self.id = id
         self.originalName = originalName
         self.category = category
         self.mediaKind = mediaKind
         self.encryptedFileName = encryptedFileName
+        self.editedFileName = editedFileName
+        self.editedFileExtension = editedFileExtension
+        self.liveVideoFileName = liveVideoFileName
         self.thumbnailFileName = thumbnailFileName
         self.folderID = folderID
         self.fileSize = fileSize
@@ -127,6 +139,25 @@ struct VaultItem: Identifiable, Codable, Hashable {
         self.durationSeconds = durationSeconds
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+    }
+
+    /// Blob that represents the version currently shown to the user: the edited copy
+    /// when one exists, otherwise the untouched original.
+    var displayedFileName: String { editedFileName ?? encryptedFileName }
+
+    var isEdited: Bool { editedFileName != nil }
+
+    var isLivePhoto: Bool { liveVideoFileName != nil }
+
+    /// Name shown in the UI and used inside exported archives. Edited photos use the
+    /// extension of the edited copy so exported bytes always match the file name.
+    var displayName: String {
+        guard editedFileName != nil, let ext = editedFileExtension, !ext.isEmpty else {
+            return originalName
+        }
+        let nsName = originalName as NSString
+        let stem = nsName.deletingPathExtension
+        return stem.isEmpty ? "\(nsName).\(ext)" : "\(stem).\(ext)"
     }
 }
 

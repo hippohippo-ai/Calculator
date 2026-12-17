@@ -399,7 +399,8 @@ final class AppModel: NSObject, ObservableObject {
             source: .camera,
             folderID: nil,
             lensTag: lensTag,
-            recordedAt: pending.recordedAt
+            recordedAt: pending.recordedAt,
+            liveVideoURL: pending.liveClipURL
         ) { result in
             switch result {
             case .success:
@@ -424,11 +425,11 @@ final class AppModel: NSObject, ObservableObject {
             plan: plan,
             format: format,
             password: password,
-            decryptItem: { [weak self] item, destinationURL in
+            decryptItem: { [weak self] item, encryptedFileNameOverride, destinationURL in
                 guard let self = self else {
                     throw VaultRepositoryError.locked
                 }
-                try self.repository.decryptItem(item, to: destinationURL)
+                try self.repository.decryptItem(item, encryptedFileName: encryptedFileNameOverride, to: destinationURL)
             },
             progress: { [weak self] fraction, message in
                 guard let self = self, self.vaultEpoch == epoch, self.exportProgress != nil else { return }

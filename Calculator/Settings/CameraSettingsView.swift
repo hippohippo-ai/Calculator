@@ -229,11 +229,34 @@ struct CameraSettingsView: View {
 
     private var photoSection: some View {
         Section {
+            Toggle(isOn: $settings.livePhotoEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("实况照片（Live）")
+                    Text("拍照时同时录制约 2 秒静音实况短片，与照片一起加密保存；在查看器中长按照片播放。与 Pro RAW 互斥。")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(AppTheme.accent)
+
+            Toggle(isOn: $settings.proRAWEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pro RAW（无损 TIFF 原片）")
+                    Text("照片以无损 TIFF 原片加密保存，不进行有损压缩。隐藏相机不使用 AVCapturePhotoOutput，因此不生成 Apple ProRAW DNG。与实况照片互斥。")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(AppTheme.accent)
+
             Picker("照片格式", selection: $settings.photoFormat) {
                 ForEach(PhotoFormat.allCases) { format in
                     Text(format.title).tag(format)
                 }
             }
+            .disabled(settings.proRAWEnabled)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -248,11 +271,23 @@ struct CameraSettingsView: View {
                     .tint(AppTheme.accent)
             }
             .padding(.vertical, 2)
+            .disabled(settings.proRAWEnabled)
+            .opacity(settings.proRAWEnabled ? 0.5 : 1.0)
         } header: {
             Text("照片设置")
         } footer: {
-            Text("照片直接由视频流帧编码为 \(settings.photoFormat.title)，不使用系统快门，全程物理静音且无闪光灯。画质越高，文件越大。")
+            Text(photoFooter)
         }
+    }
+
+    private var photoFooter: String {
+        if settings.proRAWEnabled {
+            return "Pro RAW 已开启：照片固定为无损 TIFF 原片（照片格式与画质设置暂不生效）。Pro RAW 与实况照片互斥，开启一个会自动关闭另一个。所有拍摄内容只加密保存在图库，绝不写入系统相册。"
+        }
+        if settings.livePhotoEnabled {
+            return "实况照片已开启：拍照时同时保存约 2 秒静音实况短片，与照片一起加密保存（照片仍按 \(settings.photoFormat.title) 编码）。实况与 Pro RAW 互斥，开启一个会自动关闭另一个。照片直接由视频流帧编码，全程静音且无闪光灯。"
+        }
+        return "照片直接由视频流帧编码为 \(settings.photoFormat.title)，不使用系统快门，全程物理静音且无闪光灯。可开启实况照片（附加 2 秒静音短片）或 Pro RAW（无损 TIFF 原片），两者互斥。画质越高，文件越大。"
     }
 
     // MARK: - Behavior
@@ -305,7 +340,12 @@ struct CameraSettingsView: View {
             noteRow(
                 icon: "speaker.slash.fill",
                 title: "物理级静音拍照",
-                detail: "统一从 AVCaptureVideoDataOutput 取帧并编码为 HEIC / JPEG，不使用 AVCapturePhotoOutput，避免系统快门声并兼容双摄并发。"
+                detail: "统一从 AVCaptureVideoDataOutput 取帧并编码为 HEIC / JPEG（Pro RAW 模式为无损 TIFF），不使用 AVCapturePhotoOutput，避免系统快门声并兼容双摄并发。"
+            )
+            noteRow(
+                icon: "livephoto",
+                title: "实况与 Pro RAW（互斥）",
+                detail: "实况：拍照时额外写入约 2 秒静音短片并加密保存，长按照片播放。Pro RAW：照片以无损 TIFF 原片保存。两者不能同时开启；原图、编辑后的版本与实况短片全部加密存储，不会出现在系统相册。"
             )
             noteRow(
                 icon: "bolt.slash.fill",

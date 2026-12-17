@@ -49,6 +49,15 @@ struct ImportProgressInfo: Equatable {
 struct ExportFileEntry {
     let item: VaultItem
     let archivePath: String
+    /// When set, export this encrypted blob instead of the item's displayed version
+    /// (used for the silent Live companion clip).
+    let encryptedFileNameOverride: String?
+
+    init(item: VaultItem, archivePath: String, encryptedFileNameOverride: String? = nil) {
+        self.item = item
+        self.archivePath = archivePath
+        self.encryptedFileNameOverride = encryptedFileNameOverride
+    }
 }
 
 struct ExportPlan {

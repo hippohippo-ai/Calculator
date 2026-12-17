@@ -113,11 +113,11 @@ struct VaultThumbnailView: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: item.id) {
+        .task(id: "\(item.id.uuidString)-\(item.thumbnailFileName ?? "none")") {
             guard item.mediaKind != .document else { return }
-            if let loaded = await repository.loadThumbnailAsync(for: item) {
-                image = loaded
-            }
+            let loaded = await repository.loadThumbnailAsync(for: item)
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 
@@ -315,20 +315,28 @@ struct MediaKindBadge: View {
 
     var body: some View {
         if item.mediaKind == .video {
-            HStack(spacing: 3) {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 8, weight: .bold))
-                if let duration = item.durationSeconds, let text = VaultFormat.duration(duration) {
-                    Text(text)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                }
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.55))
-            .clipShape(Capsule())
-            .padding(6)
+            badge(icon: "play.fill", text: item.durationSeconds.flatMap { VaultFormat.duration($0) }, monospaced: true)
+        } else if item.mediaKind == .photo, item.isEdited {
+            badge(icon: "crop.rotate", text: "已编辑", monospaced: false)
+        } else if item.mediaKind == .photo, item.isLivePhoto {
+            badge(icon: "livephoto", text: "LIVE", monospaced: false)
         }
+    }
+
+    private func badge(icon: String, text: String?, monospaced: Bool) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 8, weight: .bold))
+            if let text = text {
+                Text(text)
+                    .font(.system(size: 10, weight: .semibold, design: monospaced ? .monospaced : .default))
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(Color.black.opacity(0.55))
+        .clipShape(Capsule())
+        .padding(6)
     }
 }

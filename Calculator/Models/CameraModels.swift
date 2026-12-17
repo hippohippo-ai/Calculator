@@ -167,6 +167,10 @@ struct CameraConfiguration: Equatable {
     var codec: VideoCodec
     var photoFormat: PhotoFormat
     var photoQuality: Double
+    /// Captures a short silent companion clip with each photo. Mutually exclusive with Pro RAW.
+    var livePhotoEnabled: Bool
+    /// Saves photos as lossless TIFF instead of HEIC/JPEG. Mutually exclusive with Live.
+    var proRAWEnabled: Bool
     var recordAudio: Bool
     var hapticsEnabled: Bool
     var indicatorEnabled: Bool
@@ -176,10 +180,15 @@ struct CameraConfiguration: Equatable {
         codec: .hevc,
         photoFormat: .heic,
         photoQuality: 0.92,
+        livePhotoEnabled: false,
+        proRAWEnabled: false,
         recordAudio: false,
         hapticsEnabled: true,
         indicatorEnabled: false
     )
+
+    /// Extension of the raw photo file written under `.work/camera`.
+    var photoFileExtension: String { proRAWEnabled ? "tiff" : photoFormat.fileExtension }
 }
 
 /// Raw camera output waiting to be encrypted and imported by `VaultRepository`.
@@ -188,6 +197,8 @@ struct PendingCameraMedia {
     let fileURL: URL
     let lens: CameraLens?
     let recordedAt: Date
+    /// Optional silent clip that accompanies a Live-mode photo.
+    var liveClipURL: URL? = nil
 }
 
 enum CameraError: LocalizedError, Equatable {

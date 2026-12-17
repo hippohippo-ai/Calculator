@@ -4,18 +4,36 @@ import UIKit
 /// Pinch-to-zoom / double-tap-to-zoom image view backed by `UIScrollView`.
 struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
+    /// Called with `true` when the user presses and holds on the photo, and `false` when
+    /// the press ends or is cancelled. Used to play a Live photo's companion clip.
+    var onLongPressChanged: ((Bool) -> Void)? = nil
 
     func makeUIView(context: Context) -> ZoomingImageScrollView {
-        ZoomingImageScrollView(image: image)
+        let view = ZoomingImageScrollView(image: image)
+        view.onLongPressChanged = onLongPressChanged
+        return view
     }
 
     func updateUIView(_ uiView: ZoomingImageScrollView, context: Context) {
+        uiView.onLongPressChanged = onLongPressChanged
         uiView.updateImageIfNeeded(image)
     }
 }
 
 final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
+    /// Retained delegate that lets the long-press recognizer run alongside scroll pan/pinch.
+    private final class LongPressDelegate: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+
+    var onLongPressChanged: ((Bool) -> Void)?
     private let imageView = UIImageView()
+    private let longPressDelegate = LongPressDelegate()
     private var lastBoundsSize: CGSize = .zero
     private let maximumScale: CGFloat = 5.0
 
@@ -41,6 +59,12 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.2
+        longPress.allowableMovement = 40
+        longPress.delegate = longPressDelegate
+        addGestureRecognizer(longPress)
     }
 
     required init?(coder: NSCoder) {
@@ -112,6 +136,17 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImage()
+    }
+
+    @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            onLongPressChanged?(true)
+        case .ended, .cancelled, .failed:
+            onLongPressChanged?(false)
+        default:
+            break
+        }
     }
 
     @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {

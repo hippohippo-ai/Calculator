@@ -19,7 +19,7 @@ struct VaultHomeView: View {
     @State private var activeSheet: VaultSheet?
     @State private var pendingExportStart: ExportStartRequest?
     @State private var showFileImporter = false
-    @State private var viewerItem: VaultItem?
+    @State private var photoModal: PhotoModal?
     @State private var quickActionsFrame: CGRect = .zero
 
     // MARK: - Body
@@ -64,9 +64,15 @@ struct VaultHomeView: View {
         .onPreferenceChange(QuickActionsFramePreferenceKey.self) { frame in
             quickActionsFrame = frame
         }
-        .fullScreenCover(item: $viewerItem) { item in
-            SecureMediaViewer(item: item)
-                .environmentObject(appModel)
+        .fullScreenCover(item: $photoModal) { modal in
+            switch modal {
+            case .viewer(let item):
+                SecureMediaViewer(item: item)
+                    .environmentObject(appModel)
+            case .editor(let item):
+                PhotoEditorView(item: item)
+                    .environmentObject(appModel)
+            }
         }
         .sheet(item: $activeSheet, onDismiss: {
             handleActiveSheetDismissed()
@@ -455,9 +461,23 @@ struct VaultHomeView: View {
                 if isSelecting {
                     SelectionCircle(isSelected: selected)
                         .padding(7)
+                } else {
+                    Menu {
+                        itemMenu(item)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 26, height: 26)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                    }
+                    .padding(7)
+                    .accessibilityLabel("更多操作")
                 }
             }
-            Text(item.originalName)
+            Text(item.displayName)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(AppTheme.label)
                 .lineLimit(1)
@@ -483,7 +503,7 @@ struct VaultHomeView: View {
                 VaultThumbnailView(item: item, repository: repository, cornerRadius: 10)
                     .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.originalName)
+                    Text(item.displayName)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(AppTheme.label)
                         .lineLimit(2)
@@ -540,6 +560,11 @@ struct VaultHomeView: View {
         case .fileImport:
             parts.append("文件导入")
         }
+        if item.isEdited {
+            parts.append("已编辑")
+        } else if item.isLivePhoto {
+            parts.append("实况")
+        }
         if let lensTag = item.lensTag, !lensTag.isEmpty {
             parts.append(lensTag)
         }
@@ -553,6 +578,25 @@ struct VaultHomeView: View {
             openItem(item)
         } label: {
             Label(item.mediaKind == .document ? "快速查看" : "打开", systemImage: "eye")
+        }
+        if item.mediaKind == .photo {
+            Button {
+                photoModal = .editor(item)
+            } label: {
+                Label("编辑", systemImage: "crop.rotate")
+            }
+        }
+        if item.mediaKind == .photo && item.isEdited {
+            Button {
+                confirmRevertEditedPhoto(item)
+            } label: {
+                Label("恢复", systemImage: "arrow.uturn.backward.circle")
+            }
+        }
+        Button {
+            exportSingleItem(item)
+        } label: {
+            Label("导出", systemImage: "lock.doc")
         }
         Button {
             activeSheet = .move(
@@ -968,7 +1012,7 @@ struct VaultHomeView: View {
         if item.mediaKind == .document {
             activeSheet = .quickLook(item)
         } else {
-            viewerItem = item
+            photoModal = .viewer(item)
         }
     }
 
@@ -987,9 +1031,9 @@ struct VaultHomeView: View {
         case .oldestFirst:
             return items.sorted { $0.createdAt < $1.createdAt }
         case .nameAscending:
-            return items.sorted { $0.originalName.localizedStandardCompare($1.originalName) == .orderedAscending }
+            return items.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
         case .nameDescending:
-            return items.sorted { $0.originalName.localizedStandardCompare($1.originalName) == .orderedDescending }
+            return items.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedDescending }
         case .largestFirst:
             return items.sorted { $0.fileSize > $1.fileSize }
         }
@@ -1023,7 +1067,7 @@ struct VaultHomeView: View {
         // The quick-action chip row scrolls horizontally on its own; dragging it must
         // never open the discreet camera.
         guard !quickActionsFrame.contains(value.startLocation) else { return }
-        guard !isSelecting, activeSheet == nil, viewerItem == nil else { return }
+        guard !isSelecting, activeSheet == nil, photoModal == nil else { return }
         guard appModel.importProgress == nil,
               appModel.exportProgress == nil,
               appModel.shareRequest == nil,
@@ -1100,6 +1144,43 @@ struct VaultHomeView: View {
             return
         }
         activeSheet = .export(PendingExport(plan: plan))
+    }
+
+    private func exportSingleItem(_ item: VaultItem) {
+        let plan = ExportPlanner.makePlan(
+            category: item.category,
+            items: repository.items,
+            folders: repository.folders,
+            selectedItemIDs: [item.id],
+            selectedFolderIDs: []
+        )
+        guard !plan.isEmpty else {
+            appModel.alert = AppAlert(title: "无法导出", message: "该项目已不存在，请重新选择。")
+            return
+        }
+        activeSheet = .export(PendingExport(plan: plan))
+    }
+
+    private func confirmRevertEditedPhoto(_ item: VaultItem) {
+        let model = appModel
+        let repo = repository
+        appModel.alert = AppAlert(
+            title: "恢复原图",
+            message: "将移除修改后的版本，恢复只显示原始照片。原始照片一直加密保存，不受影响。",
+            primaryTitle: "恢复",
+            primaryAction: {
+                repo.revertEditedPhoto(itemID: item.id) { result in
+                    if case .failure(let error) = result {
+                        model.alert = AppAlert(
+                            title: "恢复失败",
+                            message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                        )
+                    }
+                }
+            },
+            secondaryTitle: "取消",
+            isDestructive: true
+        )
     }
 
     private func confirmDeleteSelection() {
@@ -1289,6 +1370,21 @@ private enum VaultSheet: Identifiable {
             return "export-\(pending.id.uuidString)"
         case .quickLook(let item):
             return "quickLook-\(item.id.uuidString)"
+        }
+    }
+}
+
+/// Full-screen photo presentation: viewing or non-destructive editing.
+private enum PhotoModal: Identifiable {
+    case viewer(VaultItem)
+    case editor(VaultItem)
+
+    var id: String {
+        switch self {
+        case .viewer(let item):
+            return "viewer-\(item.id.uuidString)"
+        case .editor(let item):
+            return "editor-\(item.id.uuidString)"
         }
     }
 }
