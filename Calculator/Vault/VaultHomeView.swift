@@ -458,9 +458,16 @@ struct VaultHomeView: View {
                                 lineWidth: isSelecting && selected ? 2.5 : 0.8
                             )
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .onTapGesture {
+                        handleItemTap(item)
+                    }
+                // The menu is a sibling above the tappable thumbnail so tapping the
+                // ellipsis never also opens or selects the item underneath.
                 if isSelecting {
                     SelectionCircle(isSelected: selected)
                         .padding(7)
+                        .allowsHitTesting(false)
                 } else {
                     Menu {
                         itemMenu(item)
@@ -477,19 +484,22 @@ struct VaultHomeView: View {
                     .accessibilityLabel("更多操作")
                 }
             }
-            Text(item.displayName)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(AppTheme.label)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Text("\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.shortDate(item.createdAt))")
-                .font(.system(size: 10))
-                .foregroundColor(AppTheme.secondaryLabel)
-                .lineLimit(1)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            handleItemTap(item)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.displayName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(AppTheme.label)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.shortDate(item.createdAt))")
+                    .font(.system(size: 10))
+                    .foregroundColor(AppTheme.secondaryLabel)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                handleItemTap(item)
+            }
         }
         .contextMenuIf(!isSelecting) {
             itemMenu(item)

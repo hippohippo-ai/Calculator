@@ -12,9 +12,12 @@ struct PhotoEditorView: View {
     let item: VaultItem
 
     @State private var sourceImage: UIImage?
+    /// Downscaled upright copy used only for on-screen cropping/rotation preview.
+    @State private var displaySource: UIImage?
     @State private var rotatedPreview: UIImage?
     @State private var quarterTurns = 0
     @State private var cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    @State private var rotateGeneration = 0
     @State private var isLoading = true
     @State private var isSaving = false
     @State private var errorMessage: String?
@@ -42,7 +45,7 @@ struct PhotoEditorView: View {
                 VStack(spacing: 14) {
                     ProgressView()
                         .tint(.white)
-                    Text("正在解密照片…")
+                    Text("正在解密并准备预览…")
                         .font(.footnote)
                         .foregroundColor(.white.opacity(0.72))
                 }
@@ -217,57 +220,86 @@ struct PhotoEditorView: View {
         errorMessage = nil
         let image = await repository.loadPhotoAsync(for: item)
         guard !Task.isCancelled else { return }
-        if let image = image {
-            sourceImage = image
-            rotatedPreview = image
-        } else {
+        guard let image = image else {
             errorMessage = "照片解密失败或文件已损坏。"
+            isLoading = false
+            return
         }
-        isLoading = false
+        sourceImage = image
+        // Building the preview bitmap is done off the main thread; full-resolution data is
+        // kept only for the final render so a large imported photo cannot freeze the UI.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let preview = PhotoEditRenderer.downscaled(image, maxPixelSize: 2048)
+            DispatchQueue.main.async {
+                displaySource = preview
+                rotatedPreview = preview
+                isLoading = false
+            }
+        }
     }
 
     private func rotate(by turns: Int) {
-        guard let source = sourceImage, !isSaving else { return }
+        guard let previewSource = displaySource, !isSaving else { return }
         let normalized = ((quarterTurns + turns) % 4 + 4) % 4
         quarterTurns = normalized
         cropRect = fullCropRect
-        rotatedPreview = PhotoEditRenderer.rotated(source, quarterTurns: normalized)
+        rotateGeneration += 1
+        let generation = rotateGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            let rotated = PhotoEditRenderer.rotated(previewSource, quarterTurns: normalized)
+            DispatchQueue.main.async {
+                guard generation == rotateGeneration else { return }
+                rotatedPreview = rotated
+            }
+        }
     }
 
     private func resetAdjustments() {
-        guard let source = sourceImage, !isSaving else { return }
+        guard let previewSource = displaySource, !isSaving else { return }
         quarterTurns = 0
         cropRect = fullCropRect
-        rotatedPreview = source
+        rotateGeneration += 1
+        rotatedPreview = previewSource
     }
 
     private func save() {
         guard let source = sourceImage, hasChanges, !isSaving else { return }
         isSaving = true
-        let rendered = PhotoEditRenderer.render(image: source, quarterTurns: quarterTurns, unitCropRect: cropRect)
+        let turns = quarterTurns
+        let crop = cropRect
         let originalExtension = (item.originalName as NSString).pathExtension.lowercased()
         let lossless = originalExtension == "tif" || originalExtension == "tiff"
-        let data: Data?
-        let fileExtension: String
-        if lossless {
-            data = PhotoEditRenderer.tiffData(from: rendered)
-            fileExtension = "tiff"
-        } else {
-            data = rendered.jpegData(compressionQuality: 0.95)
-            fileExtension = "jpg"
-        }
-        guard let imageData = data else {
-            isSaving = false
-            errorMessage = "无法生成编辑后的图片数据，请重试。"
-            return
-        }
-        repository.saveEditedPhoto(itemID: item.id, imageData: imageData, fileExtension: fileExtension) { result in
-            isSaving = false
-            switch result {
-            case .success:
-                dismiss()
-            case .failure(let error):
-                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        let itemID = item.id
+        // Full-resolution rotation, cropping and encoding run off the main thread.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let payload: (data: Data, fileExtension: String)? = autoreleasepool { () -> (data: Data, fileExtension: String)? in
+                let rendered = PhotoEditRenderer.render(image: source, quarterTurns: turns, unitCropRect: crop)
+                if lossless {
+                    guard let data = PhotoEditRenderer.tiffData(from: rendered) else { return nil }
+                    return (data, "tiff")
+                }
+                guard let data = rendered.jpegData(compressionQuality: 0.95) else { return nil }
+                return (data, "jpg")
+            }
+            DispatchQueue.main.async {
+                guard let payload = payload else {
+                    isSaving = false
+                    errorMessage = "无法生成编辑后的图片数据，请重试。"
+                    return
+                }
+                repository.saveEditedPhoto(
+                    itemID: itemID,
+                    imageData: payload.data,
+                    fileExtension: payload.fileExtension
+                ) { result in
+                    isSaving = false
+                    switch result {
+                    case .success:
+                        dismiss()
+                    case .failure(let error):
+                        errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    }
+                }
             }
         }
     }
@@ -276,6 +308,26 @@ struct PhotoEditorView: View {
 // MARK: - Image rendering
 
 enum PhotoEditRenderer {
+    /// Returns an upright preview copy whose longest pixel edge is at most `maxPixelSize`.
+    /// Used for on-screen display so rotating never allocates full-resolution bitmaps.
+    static func downscaled(_ image: UIImage, maxPixelSize: CGFloat) -> UIImage {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        guard pixelWidth > 0, pixelHeight > 0, maxPixelSize > 0 else { return image }
+        let longest = max(pixelWidth, pixelHeight)
+        let ratio = min(1, maxPixelSize / longest)
+        let targetSize = CGSize(
+            width: max((pixelWidth * ratio).rounded(), 1),
+            height: max((pixelHeight * ratio).rounded(), 1)
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
     /// Returns an upright copy of `image` in its pixel dimensions (EXIF orientation applied).
     static func normalized(_ image: UIImage) -> UIImage {
         if image.imageOrientation == .up, image.scale == 1, let cgImage = image.cgImage,
