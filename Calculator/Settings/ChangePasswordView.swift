@@ -65,6 +65,7 @@ struct ChangePasswordView: View {
     @State private var confirmPassword = ""
     @State private var errorMessage: String?
     @State private var successMessage: String?
+    @State private var isSubmitting = false
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {

@@ -141,7 +141,7 @@ struct ImportProgressOverlay: View {
                     .lineLimit(2)
                 Text("导入完成前请保持应用在前台。")
                     .font(.caption2)
-                    .foregroundColor(.tertiaryLabel)
+                    .foregroundColor(AppTheme.tertiaryLabel)
             }
             .padding(22)
             .frame(maxWidth: 300)

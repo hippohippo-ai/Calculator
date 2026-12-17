@@ -10,6 +10,7 @@ enum AppTheme {
     static let success = Color(red: 0.22, green: 0.80, blue: 0.47)
 
     static let background = Color(.systemGroupedBackground)
+    static let secondaryBackground = Color(.secondarySystemBackground)
     static let card = Color(.secondarySystemGroupedBackground)
     static let elevated = Color(.tertiarySystemGroupedBackground)
     static let label = Color(.label)
@@ -34,7 +35,7 @@ extension View {
         @ViewBuilder menuItems: () -> MenuContent
     ) -> some View {
         if condition {
-            self.contextMenu(menuItems)
+            self.contextMenu(menuItems: menuItems)
         } else {
             self
         }
