@@ -586,12 +586,13 @@ struct VaultHomeView: View {
                 Label("编辑", systemImage: "crop.rotate")
             }
         }
-        if item.mediaKind == .photo && item.isEdited {
+        if item.mediaKind == .photo {
             Button {
                 confirmRevertEditedPhoto(item)
             } label: {
                 Label("恢复", systemImage: "arrow.uturn.backward.circle")
             }
+            .disabled(!item.isEdited)
         }
         Button {
             exportSingleItem(item)

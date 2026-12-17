@@ -407,25 +407,35 @@ final class VaultRepository: ObservableObject {
 
     /// Decrypts an auxiliary blob (for example a Live companion clip) into a protected
     /// temporary file under `tmp/viewer`. The caller must remove it with `removeViewerFile`.
-    func prepareAuxiliaryViewerFileAsync(encryptedFileName: String, originalName: String) async throws -> URL {
+    func prepareAuxiliaryViewerFile(
+        encryptedFileName: String,
+        originalName: String,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
         let safeName = FileNames.sanitizedFileName(originalName, fallback: "preview.bin")
         let target = paths.viewerTempDirectory.appendingPathComponent("\(UUID().uuidString)_\(safeName)")
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
-            workerQueue.async { [weak self] in
-                let result: Result<URL, Error>
-                do {
-                    guard let self = self, let key = self.masterKey else {
-                        throw VaultRepositoryError.locked
-                    }
-                    try SecureFileStore.createDirectory(at: self.paths.viewerTempDirectory)
-                    let source = self.paths.filesDirectory.appendingPathComponent(encryptedFileName)
-                    try VaultCrypto.decryptFile(at: source, to: target, using: key)
-                    result = .success(target)
-                } catch {
-                    try? FileManager.default.removeItem(at: target)
-                    result = .failure(error)
+        workerQueue.async { [weak self] in
+            let result: Result<URL, Error>
+            do {
+                guard let self = self, let key = self.masterKey else {
+                    throw VaultRepositoryError.locked
                 }
-                DispatchQueue.main.async { continuation.resume(with: result) }
+                try SecureFileStore.createDirectory(at: self.paths.viewerTempDirectory)
+                let source = self.paths.filesDirectory.appendingPathComponent(encryptedFileName)
+                try VaultCrypto.decryptFile(at: source, to: target, using: key)
+                result = .success(target)
+            } catch {
+                try? FileManager.default.removeItem(at: target)
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func prepareAuxiliaryViewerFileAsync(encryptedFileName: String, originalName: String) async throws -> URL {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            prepareAuxiliaryViewerFile(encryptedFileName: encryptedFileName, originalName: originalName) { result in
+                continuation.resume(with: result)
             }
         }
     }
