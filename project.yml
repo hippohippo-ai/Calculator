@@ -1,0 +1,116 @@
+name: Calculator
+
+options:
+  bundleIdPrefix: com.discreetvault
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  generateEmptyDirectories: true
+  defaultConfig: Release
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_LANGUAGE: zh-Hans
+    SWIFT_STRICT_CONCURRENCY: minimal
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+      ONLY_ACTIVE_ARCH: YES
+    Release:
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      ENABLE_NS_ASSERTIONS: NO
+      VALIDATE_PRODUCT: YES
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      ONLY_ACTIVE_ARCH: NO
+
+packages:
+  ZipArchive:
+    url: https://github.com/ZipArchive/ZipArchive.git
+    exactVersion: 2.6.0
+  PLzmaSDK:
+    url: https://github.com/OlehKulykov/PLzmaSDK.git
+    exactVersion: 1.6.2
+
+targets:
+  Calculator:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Calculator
+        excludes:
+          - "Info.plist"
+          - "**/*.md"
+    info:
+      path: Calculator/Info.plist
+      properties:
+        CFBundleDisplayName: $(APP_DISPLAY_NAME)
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: zh-Hans
+        LSRequiresIPhoneOS: true
+        LSApplicationCategoryType: public.app-category.utilities
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+        UIApplicationSupportsIndirectInputEvents: true
+        UIFileSharingEnabled: false
+        LSSupportsOpeningDocumentsInPlace: false
+        NSCameraUsageDescription: "仅在您主动向左滑动进入隐蔽相机时，才需要访问相机来拍摄照片和视频。"
+        NSMicrophoneUsageDescription: "仅在您开启“录像时同时录音”并录制视频时，才需要访问麦克风采集声音。默认关闭，开启前不会请求权限。"
+        NSPhotoLibraryUsageDescription: "仅在您从系统相册导入项目后确认删除原文件时，才需要访问相册并删除您选中的项目。浏览与导入使用系统照片选择器，无需此权限。"
+        NSPhotoLibraryAddUsageDescription: "本应用不会自动写入系统相册；仅在您通过系统分享面板主动保存内容时才会使用相册写入能力。"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.discreetvault.calculator
+        PRODUCT_NAME: Calculator
+        APP_DISPLAY_NAME: Calculator
+        INFOPLIST_FILE: Calculator/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        SWIFT_EMIT_LOC_STRINGS: NO
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    dependencies:
+      - package: ZipArchive
+        product: ZipArchive
+      - package: PLzmaSDK
+        product: PLzmaSDK
+    scheme:
+      gatherCoverageData: false
+
+schemes:
+  Calculator:
+    build:
+      targets:
+        Calculator: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

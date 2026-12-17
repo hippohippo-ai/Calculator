@@ -1,0 +1,23 @@
+# XcodeGen output
+*.xcodeproj/
+*.xcworkspace/
+
+# Xcode / build output
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+xcuserdata/
+*.xcuserstate
+*.xcresult
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# macOS
+.DS_Store
+
+# Agent workspace metadata
+.freebuff/

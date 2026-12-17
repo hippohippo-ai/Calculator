@@ -1,0 +1,112 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Archive and package unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and Swift versions
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild -project Calculator.xcodeproj -list
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -project Calculator.xcodeproj \
+            -scheme Calculator \
+            -resolvePackageDependencies
+
+      - name: Archive (unsigned)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild \
+            -project Calculator.xcodeproj \
+            -scheme Calculator \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Calculator.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            SKIP_INSTALL=NO
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Calculator.xcarchive/Products/Applications/Calculator.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Expected app bundle was not produced at $APP_PATH"
+            find build -maxdepth 6 -print || true
+            exit 1
+          fi
+          test -x "$APP_PATH/Calculator"
+          rm -rf build/Payload build/DiscreetVault-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/Calculator.app
+          (cd build && zip -qry DiscreetVault-unsigned.ipa Payload)
+          test -s build/DiscreetVault-unsigned.ipa
+          unzip -l build/DiscreetVault-unsigned.ipa | head -20
+          ls -lh build/DiscreetVault-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DiscreetVault-unsigned-ipa
+          path: build/DiscreetVault-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release for v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          IPA="build/DiscreetVault-unsigned.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              --title "$TAG" \
+              --generate-notes
+          fi
