@@ -35,7 +35,6 @@ final class SettingsStore: ObservableObject {
             let clamped = min(max(photoQuality, 0.4), 1.0)
             if clamped != photoQuality {
                 photoQuality = clamped
-                return
             }
             defaults.set(photoQuality, forKey: Keys.photoQuality)
         }

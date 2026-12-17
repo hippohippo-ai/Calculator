@@ -17,6 +17,7 @@ struct QuickLookView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {
+        guard context.coordinator.url != url else { return }
         context.coordinator.url = url
         uiViewController.reloadData()
     }
@@ -121,8 +122,15 @@ struct QuickLookSheet: View {
         errorMessage = nil
         do {
             let url = try await repository.prepareViewerFileAsync(for: item)
+            // The repository continuation is not cancellation-aware. If the sheet already
+            // closed, erase the decrypted temporary file immediately.
+            guard !Task.isCancelled else {
+                repository.removeViewerFile(at: url)
+                return
+            }
             preparedURL = url
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
         isLoading = false

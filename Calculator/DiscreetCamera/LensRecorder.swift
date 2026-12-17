@@ -14,6 +14,7 @@ final class LensRecorder {
     private let onFailure: (CameraError) -> Void
 
     private var sessionStarted = false
+    private var protectionApplied = false
     private var finishRequested = false
     private var finished = false
     private var finishResult: Result<URL, CameraError>?
@@ -27,6 +28,7 @@ final class LensRecorder {
         videoInput: AVAssetWriterInput,
         pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor,
         audioInput: AVAssetWriterInput?,
+        protectionApplied: Bool,
         onFailure: @escaping (CameraError) -> Void
     ) {
         self.outputURL = outputURL
@@ -35,12 +37,17 @@ final class LensRecorder {
         self.videoInput = videoInput
         self.pixelBufferAdaptor = pixelBufferAdaptor
         self.audioInput = audioInput
+        self.protectionApplied = protectionApplied
         self.onFailure = onFailure
     }
 
-    /// Creates the output file (`.complete` protection), writer, video/audio inputs and
-    /// pixel buffer adaptor. The adaptor is matched to the first frame's dimensions and
-    /// pixel format so every later frame from the same connection can be appended directly.
+    /// Creates the writer, video/audio inputs and pixel buffer adaptor. The adaptor is
+    /// matched to the first frame's dimensions and pixel format so every later frame from
+    /// the same connection can be appended directly.
+    ///
+    /// `AVAssetWriter` fails if a file already exists at the output URL, so the file must
+    /// not be pre-created here; the writer creates it and `.complete` protection is applied
+    /// immediately after `startWriting()`.
     static func make(
         outputURL: URL,
         firstPixelBuffer: CVPixelBuffer,
@@ -53,15 +60,6 @@ final class LensRecorder {
         if fm.fileExists(atPath: outputURL.path) {
             try fm.removeItem(at: outputURL)
         }
-        let created = fm.createFile(
-            atPath: outputURL.path,
-            contents: nil,
-            attributes: [.protectionKey: FileProtectionType.complete]
-        )
-        guard created else {
-            throw CameraError.writeFailed("无法创建录像文件。")
-        }
-        try SecureFileStore.setCompleteProtection(at: outputURL)
 
         let width = CVPixelBufferGetWidth(firstPixelBuffer)
         let height = CVPixelBufferGetHeight(firstPixelBuffer)
@@ -77,6 +75,8 @@ final class LensRecorder {
             try? fm.removeItem(at: outputURL)
             throw CameraError.writeFailed(error.localizedDescription)
         }
+        // In case the writer created the file eagerly, protect it before writing starts.
+        try? SecureFileStore.setCompleteProtection(at: outputURL)
 
         let compression: [String: Any] = {
             var settings: [String: Any] = [
@@ -136,7 +136,17 @@ final class LensRecorder {
             try? fm.removeItem(at: outputURL)
             throw CameraError.writeFailed(message)
         }
-        try? SecureFileStore.setCompleteProtection(at: outputURL)
+        var protectionApplied = false
+        if fm.fileExists(atPath: outputURL.path) {
+            do {
+                try SecureFileStore.setCompleteProtection(at: outputURL)
+                protectionApplied = true
+            } catch {
+                writer.cancelWriting()
+                try? fm.removeItem(at: outputURL)
+                throw CameraError.writeFailed(error.localizedDescription)
+            }
+        }
 
         return LensRecorder(
             outputURL: outputURL,
@@ -145,6 +155,7 @@ final class LensRecorder {
             videoInput: videoInput,
             pixelBufferAdaptor: adaptor,
             audioInput: audioInput,
+            protectionApplied: protectionApplied,
             onFailure: onFailure
         )
     }
@@ -166,11 +177,27 @@ final class LensRecorder {
             if !self.sessionStarted {
                 self.assetWriter.startSession(atSourceTime: presentationTime)
                 self.sessionStarted = true
+                self.enforceFileProtectionIfPossible()
             }
             guard self.videoInput.isReadyForMoreMediaData else { return }
             if !self.pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: presentationTime) {
                 self.reportFailureIfNeeded(Self.cameraError(from: self.assetWriter.error, fallback: "无法写入视频帧。"))
+                return
             }
+            // Covers writers that create the output file only when the first frame arrives.
+            self.enforceFileProtectionIfPossible()
+        }
+    }
+
+    /// Applies `.complete` protection once the writer has created the output file.
+    /// Must be called on `writerQueue`.
+    private func enforceFileProtectionIfPossible() {
+        guard !protectionApplied, FileManager.default.fileExists(atPath: outputURL.path) else { return }
+        do {
+            try SecureFileStore.setCompleteProtection(at: outputURL)
+            protectionApplied = true
+        } catch {
+            reportFailureIfNeeded(.writeFailed(error.localizedDescription))
         }
     }
 

@@ -184,6 +184,7 @@ struct SecureMediaViewer: View {
         switch item.mediaKind {
         case .photo:
             let image = await repository.loadPhotoAsync(for: item)
+            guard !Task.isCancelled else { return }
             photoImage = image
             if image == nil {
                 errorMessage = "图片解密失败或文件已损坏。"
@@ -192,8 +193,15 @@ struct SecureMediaViewer: View {
         case .video:
             do {
                 let url = try await repository.prepareViewerFileAsync(for: item)
+                // The repository continuation is not cancellation-aware. If the viewer
+                // already closed, erase the decrypted temporary file immediately.
+                guard !Task.isCancelled else {
+                    repository.removeViewerFile(at: url)
+                    return
+                }
                 preparedVideoURL = url
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
             isLoading = false

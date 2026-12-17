@@ -94,6 +94,11 @@ enum PhotoLibraryImportService {
         guard let typeIdentifier = preferredTypeIdentifier(for: provider) else {
             return nil
         }
+        // Resolve the extension before entering the @Sendable loadFileRepresentation
+        // closure so the non-Sendable NSItemProvider itself is never captured there.
+        let providerExtension = provider.registeredTypeIdentifiers
+            .compactMap { UTType($0)?.preferredFilenameExtension }
+            .first ?? "bin"
         let fm = FileManager.default
         try SecureFileStore.createDirectory(at: stagingRoot)
         let directory = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -111,7 +116,7 @@ enum PhotoLibraryImportService {
                         return
                     }
                     do {
-                        let copied = try copyIntoStaging(source: url, provider: provider, directory: directory)
+                        let copied = try copyIntoStaging(source: url, providerExtension: providerExtension, directory: directory)
                         continuation.resume(returning: copied)
                     } catch {
                         continuation.resume(throwing: error)
@@ -128,10 +133,7 @@ enum PhotoLibraryImportService {
         }
     }
 
-    private static func copyIntoStaging(source: URL, provider: NSItemProvider, directory: URL) throws -> StagedCopy {
-        let providerExtension = provider.registeredTypeIdentifiers
-            .compactMap { UTType($0)?.preferredFilenameExtension }
-            .first ?? "bin"
+    private static func copyIntoStaging(source: URL, providerExtension: String, directory: URL) throws -> StagedCopy {
         let rawName = source.lastPathComponent
         let baseName = rawName.isEmpty ? "相册项目_\(UUID().uuidString.prefix(6)).\(providerExtension)" : rawName
         var safeName = FileNames.sanitizedFileName(baseName, fallback: "相册项目.\(providerExtension)")

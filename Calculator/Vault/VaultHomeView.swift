@@ -149,7 +149,7 @@ struct VaultHomeView: View {
     }
 
     private var headerSubtitle: String {
-        if let folder = openedFolder {
+        if openedFolder != nil {
             return "\(currentCategory.title) · \(folderItems.count) 个项目"
         }
         return "\(currentCategory.englishTitle) · 加密图库 · \(totalInCategory) 项"

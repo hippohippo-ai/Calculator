@@ -28,7 +28,6 @@ final class HiddenVolumeHostView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        volumeView.showsRouteButton = false
         volumeView.showsVolumeSlider = true
         volumeView.isUserInteractionEnabled = false
         addSubview(volumeView)
