@@ -97,6 +97,8 @@ struct VaultItem: Identifiable, Codable, Hashable {
     var folderID: UUID
     let fileSize: Int64
     let createdAt: Date
+    /// Set when the item is moved to Recently Deleted; nil while it is in the gallery.
+    var deletedAt: Date?
     let source: VaultItemSource
     var lensTag: String?
     let durationSeconds: Double?
@@ -120,7 +122,8 @@ struct VaultItem: Identifiable, Codable, Hashable {
         pixelHeight: Int? = nil,
         editedFileName: String? = nil,
         editedFileExtension: String? = nil,
-        liveVideoFileName: String? = nil
+        liveVideoFileName: String? = nil,
+        deletedAt: Date? = nil
     ) {
         self.id = id
         self.originalName = originalName
@@ -134,6 +137,7 @@ struct VaultItem: Identifiable, Codable, Hashable {
         self.folderID = folderID
         self.fileSize = fileSize
         self.createdAt = createdAt
+        self.deletedAt = deletedAt
         self.source = source
         self.lensTag = lensTag
         self.durationSeconds = durationSeconds
@@ -148,6 +152,8 @@ struct VaultItem: Identifiable, Codable, Hashable {
     var isEdited: Bool { editedFileName != nil }
 
     var isLivePhoto: Bool { liveVideoFileName != nil }
+
+    var isTrashed: Bool { deletedAt != nil }
 
     /// Name shown in the UI and used inside exported archives. Edited photos use the
     /// extension of the edited copy so exported bytes always match the file name.

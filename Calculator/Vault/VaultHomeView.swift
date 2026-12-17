@@ -317,6 +317,13 @@ struct VaultHomeView: View {
                 QuickActionChip(title: "新建文件夹", systemImage: "folder.badge.plus") {
                     activeSheet = .folderEditor(.create(category: currentCategory))
                 }
+                QuickActionChip(
+                    title: repository.trashedItems.isEmpty ? "最近删除" : "最近删除（\(repository.trashedItems.count)）",
+                    systemImage: "trash",
+                    tint: repository.trashedItems.isEmpty ? AppTheme.secondaryLabel : AppTheme.orange
+                ) {
+                    activeSheet = .trash
+                }
                 QuickActionChip(title: "相册导入", systemImage: "photo.on.rectangle") {
                     activeSheet = .photoPicker
                 }
@@ -600,7 +607,7 @@ struct VaultHomeView: View {
             Button {
                 confirmRevertEditedPhoto(item)
             } label: {
-                Label("恢复", systemImage: "arrow.uturn.backward.circle")
+                Label("恢复原图", systemImage: "arrow.uturn.backward.circle")
             }
             .disabled(!item.isEdited)
         }
@@ -1212,12 +1219,21 @@ struct VaultHomeView: View {
             parts.append("\(singleCount) 个文件")
         }
         let detail = parts.isEmpty ? "所选内容" : parts.joined(separator: "和")
+        let retentionDays = VaultRepository.trashRetentionDays
+        let message: String
+        if !affectedFolders.isEmpty && singleCount > 0 {
+            message = "将删除 \(detail)。文件夹中的文件和选中的文件都会移到“最近删除”，\(retentionDays) 天内可恢复；文件夹本身不会恢复。"
+        } else if !affectedFolders.isEmpty {
+            message = "将删除 \(detail)。其中的文件会移到“最近删除”，\(retentionDays) 天内可恢复；文件夹本身不会恢复。"
+        } else {
+            message = "将删除 \(detail)。文件会移到“最近删除”，\(retentionDays) 天内可恢复。"
+        }
 
         let model = appModel
         let repo = repository
         appModel.alert = AppAlert(
             title: "确认删除",
-            message: "将永久删除 \(detail)。删除后无法恢复。",
+            message: message,
             primaryTitle: "删除",
             primaryAction: { [weak model] in
                 guard let model = model else { return }
@@ -1226,7 +1242,7 @@ struct VaultHomeView: View {
                     openedFolderID = nil
                 }
                 if !itemIDs.isEmpty {
-                    repo.deleteItems(ids: itemIDs) { result in
+                    repo.moveItemsToTrash(ids: itemIDs) { result in
                         if case .failure(let error) = result {
                             model.alert = AppAlert(
                                 title: "删除失败",
@@ -1255,8 +1271,8 @@ struct VaultHomeView: View {
         guard !folder.isDefault else { return }
         let count = repository.itemCount(inFolder: folder.id)
         let message = count > 0
-            ? "将永久删除文件夹「\(folder.name)」及其中的 \(count) 个文件。删除后无法恢复。"
-            : "将永久删除空文件夹「\(folder.name)」。"
+            ? "将删除文件夹「\(folder.name)」。其中的 \(count) 个文件会移到“最近删除”，\(VaultRepository.trashRetentionDays) 天内可恢复；文件夹本身不会恢复。"
+            : "将删除空文件夹「\(folder.name)」。"
         let model = appModel
         let repo = repository
         appModel.alert = AppAlert(
@@ -1291,10 +1307,10 @@ struct VaultHomeView: View {
         let repo = repository
         appModel.alert = AppAlert(
             title: "删除文件",
-            message: "将永久删除 \(count) 个文件。删除后无法恢复。",
+            message: "将把 \(count) 个文件移到“最近删除”，\(VaultRepository.trashRetentionDays) 天内可恢复。",
             primaryTitle: "删除",
             primaryAction: {
-                repo.deleteItems(ids: ids) { result in
+                repo.moveItemsToTrash(ids: ids) { result in
                     if case .failure(let error) = result {
                         model.alert = AppAlert(
                             title: "删除失败",
@@ -1329,6 +1345,9 @@ struct VaultHomeView: View {
                 .environmentObject(appModel)
                 .environmentObject(appModel.settings)
                 .environmentObject(repository)
+        case .trash:
+            RecentlyDeletedView()
+                .environmentObject(repository)
         case .photoPicker:
             PhotoPickerView { results in
                 appModel.startPhotoImport(results: results)
@@ -1361,6 +1380,7 @@ struct VaultHomeView: View {
 
 private enum VaultSheet: Identifiable {
     case settings
+    case trash
     case photoPicker
     case folderEditor(FolderEditorView.Mode)
     case move(MoveItemRequest)
@@ -1371,6 +1391,8 @@ private enum VaultSheet: Identifiable {
         switch self {
         case .settings:
             return "settings"
+        case .trash:
+            return "trash"
         case .photoPicker:
             return "photoPicker"
         case .folderEditor(let mode):

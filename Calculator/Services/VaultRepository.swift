@@ -45,10 +45,15 @@ enum VaultRepositoryError: LocalizedError {
 final class VaultRepository: ObservableObject {
     static let defaultFolderName = "默认文件夹"
 
+    /// Deleted items stay recoverable in Recently Deleted for this many days.
+    static let trashRetentionDays = 30
+    static let trashRetentionInterval: TimeInterval = TimeInterval(trashRetentionDays) * 24 * 60 * 60
+
     static let indexAAD = Data("Calculator.Vault.Index.v1".utf8)
     static let thumbnailAAD = Data("Calculator.Vault.Thumbnail.v1".utf8)
 
     @Published private(set) var items: [VaultItem] = []
+    @Published private(set) var trashedItems: [VaultItem] = []
     @Published private(set) var folders: [VaultFolder] = []
     @Published private(set) var isUnlocked = false
 
@@ -77,8 +82,10 @@ final class VaultRepository: ObservableObject {
         }
         let apply: () -> Void = { [weak self] in
             guard let self = self else { return }
+            let split = Self.splitItems(snapshot.items)
             self.folders = snapshot.folders
-            self.items = snapshot.items
+            self.items = split.active
+            self.trashedItems = split.trashed
             self.isUnlocked = true
         }
         if Thread.isMainThread {
@@ -107,6 +114,7 @@ final class VaultRepository: ObservableObject {
             self.isUnlocked = false
             self.folders = []
             self.items = []
+            self.trashedItems = []
         }
         if Thread.isMainThread {
             clearPublished()
@@ -121,6 +129,39 @@ final class VaultRepository: ObservableObject {
 
     func itemCount(inFolder folderID: UUID) -> Int {
         items.reduce(0) { $0 + ($1.folderID == folderID ? 1 : 0) }
+    }
+
+    /// Expiration date of a trashed item, or nil for an active item.
+    static func trashExpirationDate(for item: VaultItem) -> Date? {
+        item.deletedAt.map { $0.addingTimeInterval(trashRetentionInterval) }
+    }
+
+    private static func isTrashExpired(_ item: VaultItem, now: Date) -> Bool {
+        guard let deletedAt = item.deletedAt else { return false }
+        return now.timeIntervalSince(deletedAt) >= trashRetentionInterval
+    }
+
+    /// Splits the index into active items (original order) and trashed items (newest
+    /// deletion first). Active items are the only ones published through `items`.
+    private static func splitItems(_ all: [VaultItem]) -> (active: [VaultItem], trashed: [VaultItem]) {
+        var active: [VaultItem] = []
+        var trashed: [VaultItem] = []
+        active.reserveCapacity(all.count)
+        for item in all {
+            if item.deletedAt == nil {
+                active.append(item)
+            } else {
+                trashed.append(item)
+            }
+        }
+        trashed.sort { lhs, rhs in
+            let lhsDate = lhs.deletedAt ?? .distantPast
+            let rhsDate = rhs.deletedAt ?? .distantPast
+            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        return (active, trashed)
     }
 
     // MARK: - Pending camera recovery
@@ -296,7 +337,8 @@ final class VaultRepository: ObservableObject {
         }
     }
 
-    func deleteItems(
+    /// Moves active items into Recently Deleted without removing their encrypted blobs.
+    func moveItemsToTrash(
         ids: Set<UUID>,
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) {
@@ -304,12 +346,78 @@ final class VaultRepository: ObservableObject {
             let result: Result<Void, Error>
             do {
                 guard let self = self else { throw VaultRepositoryError.locked }
-                try self.deleteItemsLocked(ids: ids)
+                try self.moveItemsToTrashLocked(ids: ids)
                 result = .success(Void())
             } catch {
                 result = .failure(error)
             }
             DispatchQueue.main.async { completion?(result) }
+        }
+    }
+
+    /// Restores trashed items to their original folder when it still exists; otherwise
+    /// restores them to the default folder of their category.
+    func restoreItems(
+        ids: Set<UUID>,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) {
+        workerQueue.async { [weak self] in
+            let result: Result<Void, Error>
+            do {
+                guard let self = self else { throw VaultRepositoryError.locked }
+                try self.restoreItemsLocked(ids: ids)
+                result = .success(Void())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion?(result) }
+        }
+    }
+
+    /// Permanently removes items that are already in Recently Deleted. Active items are
+    /// never touched, even if their identifiers are passed by mistake.
+    func permanentlyDeleteTrashItems(
+        ids: Set<UUID>,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) {
+        workerQueue.async { [weak self] in
+            let result: Result<Void, Error>
+            do {
+                guard let self = self else { throw VaultRepositoryError.locked }
+                try self.permanentlyDeleteTrashItemsLocked(ids: ids)
+                result = .success(Void())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion?(result) }
+        }
+    }
+
+    /// Permanently removes every item in Recently Deleted.
+    func emptyTrash(
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) {
+        workerQueue.async { [weak self] in
+            let result: Result<Void, Error>
+            do {
+                guard let self = self else { throw VaultRepositoryError.locked }
+                try self.emptyTrashLocked()
+                result = .success(Void())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion?(result) }
+        }
+    }
+
+    /// Permanently removes trashed items whose 30-day retention window has elapsed.
+    /// Safe to call repeatedly; expired items are also purged on unlock.
+    func purgeExpiredTrash(completion: (() -> Void)? = nil) {
+        workerQueue.async { [weak self] in
+            if let self = self, self.masterKey != nil {
+                _ = try? self.purgeExpiredTrashLocked(now: Date())
+            }
+            DispatchQueue.main.async { completion?() }
         }
     }
 
@@ -568,10 +676,15 @@ final class VaultRepository: ObservableObject {
             }
         }
 
-        // Repair items whose folder was lost or belongs to another category.
+        // Repair active items whose folder was lost or belongs to another category.
+        // Trashed items keep their original folder reference so restore can try it first.
         let validFolderIDs = Set(loaded.folders.map { $0.id })
         var repairedItems: [VaultItem] = []
         for var item in loaded.items {
+            if item.deletedAt != nil {
+                repairedItems.append(item)
+                continue
+            }
             if validFolderIDs.contains(item.folderID) {
                 repairedItems.append(item)
             } else if let fallback = loaded.folders.first(where: { $0.isDefault && $0.category == item.category }) {
@@ -585,10 +698,23 @@ final class VaultRepository: ObservableObject {
         loaded.items = repairedItems
         loaded.version = 1
 
+        // Permanently remove trashed items whose 30-day retention window already elapsed.
+        let now = Date()
+        let expiredItems = loaded.items.filter { Self.isTrashExpired($0, now: now) }
+        if !expiredItems.isEmpty {
+            let expiredIDs = Set(expiredItems.map { $0.id })
+            loaded.items.removeAll { expiredIDs.contains($0.id) }
+            changed = true
+        }
+
         masterKey = key
         index = loaded
         if changed {
             try saveIndexLocked()
+        }
+        // Remove blobs only after the updated index is safely committed.
+        for item in expiredItems {
+            removeItemBlobsLocked(item)
         }
         return loaded
     }
@@ -619,14 +745,20 @@ final class VaultRepository: ObservableObject {
     private func publishLocked() {
         guard let current = index else { return }
         let foldersCopy = current.folders
-        let itemsCopy = current.items
+        let split = Self.splitItems(current.items)
+        let itemsCopy = split.active
+        let trashedCopy = split.trashed
         let apply: () -> Void = { [weak self] in
-            guard let self = self else { return }
+            // A queued publish must never repopulate the UI after a hard lock has cleared it.
+            guard let self = self, self.isUnlocked else { return }
             if self.folders != foldersCopy {
                 self.folders = foldersCopy
             }
             if self.items != itemsCopy {
                 self.items = itemsCopy
+            }
+            if self.trashedItems != trashedCopy {
+                self.trashedItems = trashedCopy
             }
         }
         if Thread.isMainThread {
@@ -862,9 +994,10 @@ final class VaultRepository: ObservableObject {
     }
 
     /// Removes every encrypted blob owned by an item (original, edited copy, Live clip,
-    /// thumbnail). Used after an index commit when deleting items or whole folders.
+    /// thumbnail). Used only after an item permanently leaves Recently Deleted.
     private func removeItemBlobsLocked(_ item: VaultItem) {
         let fm = FileManager.default
+        thumbnailCache.removeObject(forKey: item.id.uuidString as NSString)
         try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(item.encryptedFileName))
         if let editedName = item.editedFileName {
             try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(editedName))
@@ -956,20 +1089,19 @@ final class VaultRepository: ObservableObject {
             throw VaultRepositoryError.defaultFolderProtected
         }
         let previousIndex = workingIndex
-        let removedItems = workingIndex.items.filter { $0.folderID == id }
+        let now = Date()
         workingIndex.folders.removeAll { $0.id == id }
-        workingIndex.items.removeAll { $0.folderID == id }
+        // Deleting a folder keeps its encrypted files recoverable through Recently Deleted.
+        // The folder itself is removed; restored files fall back to the default folder.
+        for position in workingIndex.items.indices where workingIndex.items[position].folderID == id && workingIndex.items[position].deletedAt == nil {
+            workingIndex.items[position].deletedAt = now
+        }
         index = workingIndex
         do {
             try saveIndexLocked()
         } catch {
             index = previousIndex
             throw error
-        }
-        // Remove encrypted blobs after the index commit. Orphaned encrypted blobs are
-        // inaccessible, and failures here must not break deletion of the folder record.
-        for item in removedItems {
-            removeItemBlobsLocked(item)
         }
         publishLocked()
     }
@@ -1002,19 +1134,79 @@ final class VaultRepository: ObservableObject {
         publishLocked()
     }
 
-    private func deleteItemsLocked(ids: Set<UUID>) throws {
+    private func moveItemsToTrashLocked(ids: Set<UUID>, now: Date = Date()) throws {
         guard masterKey != nil, var workingIndex = index else {
             throw VaultRepositoryError.locked
         }
         let previousIndex = workingIndex
-        let removedItems = workingIndex.items.filter { ids.contains($0.id) }
-        guard !removedItems.isEmpty else { return }
-        workingIndex.items.removeAll { ids.contains($0.id) }
+        var changed = false
+        for position in workingIndex.items.indices
+        where ids.contains(workingIndex.items[position].id) && workingIndex.items[position].deletedAt == nil {
+            workingIndex.items[position].deletedAt = now
+            changed = true
+        }
+        guard changed else { return }
         index = workingIndex
         do {
             try saveIndexLocked()
         } catch {
-            // Restore the exact previous order; none of the removed files were touched.
+            index = previousIndex
+            throw error
+        }
+        publishLocked()
+    }
+
+    private func restoreItemsLocked(ids: Set<UUID>) throws {
+        guard masterKey != nil, var workingIndex = index else {
+            throw VaultRepositoryError.locked
+        }
+        let previousIndex = workingIndex
+        var changed = false
+        for position in workingIndex.items.indices {
+            guard ids.contains(workingIndex.items[position].id),
+                  workingIndex.items[position].deletedAt != nil else { continue }
+            workingIndex.items[position].deletedAt = nil
+            changed = true
+
+            let category = workingIndex.items[position].category
+            let folderID = workingIndex.items[position].folderID
+            let folderExists = workingIndex.folders.contains { $0.id == folderID && $0.category == category }
+            guard !folderExists else { continue }
+
+            let fallbackID: UUID
+            if let fallback = workingIndex.folders.first(where: { $0.isDefault && $0.category == category }) {
+                fallbackID = fallback.id
+            } else {
+                let folder = VaultFolder(name: Self.defaultFolderName, category: category, isDefault: true)
+                workingIndex.folders.append(folder)
+                fallbackID = folder.id
+            }
+            workingIndex.items[position].folderID = fallbackID
+        }
+        guard changed else { return }
+        index = workingIndex
+        do {
+            try saveIndexLocked()
+        } catch {
+            index = previousIndex
+            throw error
+        }
+        publishLocked()
+    }
+
+    private func permanentlyDeleteTrashItemsLocked(ids: Set<UUID>) throws {
+        guard masterKey != nil, var workingIndex = index else {
+            throw VaultRepositoryError.locked
+        }
+        let previousIndex = workingIndex
+        let removedItems = workingIndex.items.filter { ids.contains($0.id) && $0.deletedAt != nil }
+        guard !removedItems.isEmpty else { return }
+        let removedIDs = Set(removedItems.map { $0.id })
+        workingIndex.items.removeAll { removedIDs.contains($0.id) }
+        index = workingIndex
+        do {
+            try saveIndexLocked()
+        } catch {
             index = previousIndex
             throw error
         }
@@ -1022,6 +1214,51 @@ final class VaultRepository: ObservableObject {
             removeItemBlobsLocked(item)
         }
         publishLocked()
+    }
+
+    private func emptyTrashLocked() throws {
+        guard masterKey != nil, var workingIndex = index else {
+            throw VaultRepositoryError.locked
+        }
+        let previousIndex = workingIndex
+        let removedItems = workingIndex.items.filter { $0.deletedAt != nil }
+        guard !removedItems.isEmpty else { return }
+        workingIndex.items.removeAll { $0.deletedAt != nil }
+        index = workingIndex
+        do {
+            try saveIndexLocked()
+        } catch {
+            index = previousIndex
+            throw error
+        }
+        for item in removedItems {
+            removeItemBlobsLocked(item)
+        }
+        publishLocked()
+    }
+
+    @discardableResult
+    private func purgeExpiredTrashLocked(now: Date = Date()) throws -> Bool {
+        guard masterKey != nil, var workingIndex = index else {
+            throw VaultRepositoryError.locked
+        }
+        let expiredItems = workingIndex.items.filter { Self.isTrashExpired($0, now: now) }
+        guard !expiredItems.isEmpty else { return false }
+        let previousIndex = workingIndex
+        let expiredIDs = Set(expiredItems.map { $0.id })
+        workingIndex.items.removeAll { expiredIDs.contains($0.id) }
+        index = workingIndex
+        do {
+            try saveIndexLocked()
+        } catch {
+            index = previousIndex
+            throw error
+        }
+        for item in expiredItems {
+            removeItemBlobsLocked(item)
+        }
+        publishLocked()
+        return true
     }
 
     private static func validatedFolderName(
