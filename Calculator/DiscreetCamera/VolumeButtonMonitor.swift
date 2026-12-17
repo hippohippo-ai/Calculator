@@ -31,6 +31,10 @@ final class VolumeButtonMonitor {
     private var onVolumeDown: (() -> Void)?
 
     private weak var attachedVolumeView: MPVolumeView?
+    private var activatedAudioSession = false
+    private var previousCategory: AVAudioSession.Category?
+    private var previousCategoryMode: AVAudioSession.Mode?
+    private var previousCategoryOptions: AVAudioSession.CategoryOptions?
     private var lastObservedVolume: Float = 0.0
     private var lastTriggerAt = Date.distantPast
     private var suppressUntil = Date.distantPast
@@ -81,6 +85,8 @@ final class VolumeButtonMonitor {
         resetWorkItem = nil
 
         self.onVolumeDown = onVolumeDown
+        // Read the user's volume before touching the audio session so the value restored
+        // on exit is always the real original volume.
         let currentVolume = audioSession.outputVolume
         originalVolume = currentVolume
         lastObservedVolume = currentVolume
@@ -97,6 +103,13 @@ final class VolumeButtonMonitor {
             hasAppliedInitialRaise = true
         }
         isActive = true
+
+        // With no audio input (the default silent-video configuration) the audio session
+        // is inactive, so hardware buttons adjust ringer volume and `outputVolume` KVO
+        // never fires. A silent `.playback` + `.mixWithOthers` session routes the buttons
+        // to media volume without interrupting other apps' audio, and the hidden
+        // MPVolumeView suppresses the system volume HUD.
+        activateAudioSessionIfNeeded()
 
         if needsInitialRaise {
             let epoch = activationEpoch
@@ -119,6 +132,57 @@ final class VolumeButtonMonitor {
 
         let epoch = activationEpoch
         setSystemVolume(originalVolume, retriesLeft: 6, epoch: epoch)
+        scheduleAudioSessionRelease(epoch: epoch)
+    }
+
+    // MARK: - Audio session routing
+
+    private func activateAudioSessionIfNeeded() {
+        guard !activatedAudioSession else { return }
+        previousCategory = audioSession.category
+        previousCategoryMode = audioSession.mode
+        previousCategoryOptions = audioSession.categoryOptions
+        do {
+            try audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try audioSession.setActive(true)
+            activatedAudioSession = true
+            // Ignore any KVO churn caused by the category/activation change itself.
+            suppressUntil = Date().addingTimeInterval(0.35)
+        } catch {
+            activatedAudioSession = false
+            previousCategory = nil
+            previousCategoryMode = nil
+            previousCategoryOptions = nil
+        }
+    }
+
+    private func scheduleAudioSessionRelease(epoch: Int) {
+        guard activatedAudioSession else { return }
+        // Wait past the volume-restore retries and past camera teardown so a capture
+        // session that added a microphone input is never stripped of its audio session
+        // while it is still saving.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self = self, self.activationEpoch == epoch, !self.isActive else { return }
+            self.releaseAudioSession()
+        }
+    }
+
+    private func releaseAudioSession() {
+        guard activatedAudioSession else { return }
+        activatedAudioSession = false
+        try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+        // AVCaptureSession replaces the category with `.playAndRecord` when an audio input
+        // is present; restore the app's previous category once capture is over.
+        if let category = previousCategory {
+            try? audioSession.setCategory(
+                category,
+                mode: previousCategoryMode ?? .default,
+                options: previousCategoryOptions ?? []
+            )
+        }
+        previousCategory = nil
+        previousCategoryMode = nil
+        previousCategoryOptions = nil
     }
 
     // MARK: - KVO processing

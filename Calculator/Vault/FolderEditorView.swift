@@ -149,6 +149,8 @@ struct MoveItemRequest: Identifiable {
 struct MoveItemSheet: View {
     let request: MoveItemRequest
     let repository: VaultRepository
+    /// Called once every requested item has been moved successfully.
+    let onMoved: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var isMoving = false
@@ -285,6 +287,7 @@ struct MoveItemSheet: View {
     private func moveNext(ids: [UUID], index: Int, destination: VaultFolder) {
         guard index < ids.count else {
             isMoving = false
+            onMoved()
             dismiss()
             return
         }

@@ -31,6 +31,16 @@ final class CalculatorEngine: ObservableObject {
 
     private let maximumDigits = 16
     private let posixLocale = Locale(identifier: "en_US_POSIX")
+    /// Non-raising decimal behavior: `NSDecimalNumber`'s default behavior raises an
+    /// Objective-C exception (which Swift cannot catch) on overflow or underflow.
+    private static let decimalHandler = NSDecimalNumberHandler(
+        roundingMode: .plain,
+        scale: 10,
+        raiseOnExactness: false,
+        raiseOnOverflow: false,
+        raiseOnUnderflow: false,
+        raiseOnDivideByZero: false
+    )
 
     // MARK: - Button labels
 
@@ -270,13 +280,13 @@ final class CalculatorEngine: ObservableObject {
         let raw: NSDecimalNumber
         switch operation {
         case .add:
-            raw = left.adding(right)
+            raw = left.adding(right, withBehavior: Self.decimalHandler)
         case .subtract:
-            raw = left.subtracting(right)
+            raw = left.subtracting(right, withBehavior: Self.decimalHandler)
         case .multiply:
-            raw = left.multiplying(by: right)
+            raw = left.multiplying(by: right, withBehavior: Self.decimalHandler)
         case .divide:
-            raw = left.dividing(by: right)
+            raw = left.dividing(by: right, withBehavior: Self.decimalHandler)
         }
         if raw == NSDecimalNumber.notANumber { return nil }
         var value = raw.decimalValue

@@ -20,6 +20,7 @@ struct VaultHomeView: View {
     @State private var pendingExportStart: ExportStartRequest?
     @State private var showFileImporter = false
     @State private var viewerItem: VaultItem?
+    @State private var quickActionsFrame: CGRect = .zero
 
     // MARK: - Body
 
@@ -58,6 +59,10 @@ struct VaultHomeView: View {
 
                 bottomArea
             }
+        }
+        .coordinateSpace(name: "vaultRoot")
+        .onPreferenceChange(QuickActionsFramePreferenceKey.self) { frame in
+            quickActionsFrame = frame
         }
         .fullScreenCover(item: $viewerItem) { item in
             SecureMediaViewer(item: item)
@@ -322,6 +327,14 @@ struct VaultHomeView: View {
             .padding(.vertical, 2)
             .padding(.horizontal, 1)
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: QuickActionsFramePreferenceKey.self,
+                    value: proxy.frame(in: .named("vaultRoot"))
+                )
+            }
+        )
     }
 
     // MARK: - Root & folder content
@@ -998,7 +1011,7 @@ struct VaultHomeView: View {
     // MARK: - Swipe left to camera
 
     private var gallerySwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 30, coordinateSpace: .local)
+        DragGesture(minimumDistance: 30, coordinateSpace: .named("vaultRoot"))
             .onEnded { value in
                 handleGalleryDrag(value)
             }
@@ -1007,6 +1020,9 @@ struct VaultHomeView: View {
     private func handleGalleryDrag(_ value: DragGesture.Value) {
         // Only the category root of the gallery opens the camera.
         guard openedFolder == nil else { return }
+        // The quick-action chip row scrolls horizontally on its own; dragging it must
+        // never open the discreet camera.
+        guard !quickActionsFrame.contains(value.startLocation) else { return }
         guard !isSelecting, activeSheet == nil, viewerItem == nil else { return }
         guard appModel.importProgress == nil,
               appModel.exportProgress == nil,
@@ -1229,7 +1245,9 @@ struct VaultHomeView: View {
         case .folderEditor(let mode):
             FolderEditorView(mode: mode, repository: repository)
         case .move(let request):
-            MoveItemSheet(request: request, repository: repository)
+            MoveItemSheet(request: request, repository: repository) {
+                endSelection()
+            }
         case .export(let pending):
             ExportSheetView(pending: pending, onConfirm: { format, password in
                 endSelection()
@@ -1272,5 +1290,14 @@ private enum VaultSheet: Identifiable {
         case .quickLook(let item):
             return "quickLook-\(item.id.uuidString)"
         }
+    }
+}
+
+/// Frame of the horizontal quick-action chip row in the gallery's root coordinate space.
+private struct QuickActionsFramePreferenceKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = nextValue()
     }
 }
