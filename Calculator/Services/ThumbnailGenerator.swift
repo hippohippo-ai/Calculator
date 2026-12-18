@@ -165,7 +165,7 @@ enum ThumbnailGenerator {
         if semaphore.wait(timeout: .now() + 5.0) == .timedOut {
             task.cancel()
         }
-        guard let cgImage = box.snapshot() else { return nil }
+        guard let cgImage = box.snapshot else { return nil }
         return UIImage(cgImage: cgImage)
     }
 }
