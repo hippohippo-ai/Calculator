@@ -16,7 +16,37 @@ struct MediaMetadata {
 }
 
 private final class MediaMetadataBox: @unchecked Sendable {
-    var value = MediaMetadata()
+    private let lock = NSLock()
+    private var value = MediaMetadata()
+
+    func update(_ block: (inout MediaMetadata) -> Void) {
+        lock.lock()
+        block(&value)
+        lock.unlock()
+    }
+
+    var snapshot: MediaMetadata {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+private final class CGImageBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: CGImage?
+
+    func set(_ image: CGImage) {
+        lock.lock()
+        value = image
+        lock.unlock()
+    }
+
+    var snapshot: CGImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }
 
 enum ThumbnailGenerator {
@@ -41,12 +71,12 @@ enum ThumbnailGenerator {
             let asset = AVURLAsset(url: url)
             let box = MediaMetadataBox()
             let semaphore = DispatchSemaphore(value: 0)
-            Task.detached(priority: .userInitiated) {
+            let task = Task.detached(priority: .userInitiated) {
                 defer { semaphore.signal() }
                 if let duration = try? await asset.load(.duration) {
                     let seconds = CMTimeGetSeconds(duration)
                     if seconds.isFinite, seconds > 0 {
-                        box.value.durationSeconds = seconds
+                        box.update { $0.durationSeconds = seconds }
                     }
                 }
                 if let tracks = try? await asset.loadTracks(withMediaType: .video),
@@ -57,13 +87,17 @@ enum ThumbnailGenerator {
                     let width = Int(abs(transformed.width).rounded())
                     let height = Int(abs(transformed.height).rounded())
                     if width > 0, height > 0 {
-                        box.value.pixelWidth = width
-                        box.value.pixelHeight = height
+                        box.update {
+                            $0.pixelWidth = width
+                            $0.pixelHeight = height
+                        }
                     }
                 }
             }
-            semaphore.wait()
-            return box.value
+            if semaphore.wait(timeout: .now() + 5.0) == .timedOut {
+                task.cancel()
+            }
+            return box.snapshot
         case .document:
             return MediaMetadata()
         }
@@ -116,12 +150,22 @@ enum ThumbnailGenerator {
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
         let preferredTime = CMTime(seconds: 0.1, preferredTimescale: 600)
-        if let image = try? generator.copyCGImage(at: preferredTime, actualTime: nil) {
-            return UIImage(cgImage: image)
+        let box = CGImageBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        let task = Task.detached(priority: .userInitiated) {
+            defer { semaphore.signal() }
+            if let image = try? generator.copyCGImage(at: preferredTime, actualTime: nil) {
+                box.set(image)
+                return
+            }
+            if let image = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+                box.set(image)
+            }
         }
-        if let image = try? generator.copyCGImage(at: .zero, actualTime: nil) {
-            return UIImage(cgImage: image)
+        if semaphore.wait(timeout: .now() + 5.0) == .timedOut {
+            task.cancel()
         }
-        return nil
+        guard let cgImage = box.snapshot() else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 }

@@ -72,6 +72,7 @@ final class ArchiveExporter {
 
     private var isExporting = false
     private var cancelRequested = false
+    private var purgeAllAfterExport = false
     private var activeSessionID = UUID()
     private var activeSessionDirectory: URL?
     private var abortCurrent: (() -> Void)?
@@ -213,18 +214,27 @@ final class ArchiveExporter {
                 try? fm.removeItem(at: stagingDir)
                 try SecureFileStore.setCompleteProtection(at: archiveURL)
 
-                self.clearActive(sessionID: sessionID)
-                self.report(progress, fraction: 1.0, message: "加密打包完成")
-                let request = ExportShareRequest(url: archiveURL, sessionDirectory: sessionDir, format: format)
-                result = .success(request)
+                let purgeAll = self.clearActive(sessionID: sessionID)
+                if purgeAll {
+                    try? fm.removeItem(at: sessionDir)
+                    SecureFileStore.removeContents(of: self.baseTemp)
+                    result = .failure(ArchiveExportError.cancelled)
+                } else {
+                    self.report(progress, fraction: 1.0, message: "加密打包完成")
+                    let request = ExportShareRequest(url: archiveURL, sessionDirectory: sessionDir, format: format)
+                    result = .success(request)
+                }
             } catch {
                 try? fm.removeItem(at: stagingDir)
                 let zipCancelled = (error as? ZipArchiveWriteError) == .cancelled
                 let wasCancelled = self.isCancelled(sessionID: sessionID)
                     || (error as? ArchiveExportError)?.isCancellation == true
                     || zipCancelled
-                self.clearActive(sessionID: sessionID)
+                let purgeAll = self.clearActive(sessionID: sessionID)
                 try? fm.removeItem(at: sessionDir)
+                if purgeAll {
+                    SecureFileStore.removeContents(of: self.baseTemp)
+                }
                 if wasCancelled {
                     result = .failure(ArchiveExportError.cancelled)
                 } else if let exportError = error as? ArchiveExportError {
@@ -242,8 +252,9 @@ final class ArchiveExporter {
 
     /// Aborts an in-flight export (7z is aborted immediately; ZIP stops at the next check)
     /// and erases any idle temporary export data. Plaintext staging is always protected by
-    /// `.complete` file protection and is removed as soon as the worker unwinds.
-    func cancelAndCleanup() {
+    /// `.complete` file protection and is removed as soon as the worker unwinds. Sessions in
+    /// `excludedDirectories` are kept for their pending deferred share cleanup.
+    func cancelAndCleanup(excluding excludedDirectories: Set<URL> = []) {
         stateLock.lock()
         cancelRequested = true
         let abort = abortCurrent
@@ -253,18 +264,36 @@ final class ArchiveExporter {
             activeSessionDirectory = nil
             abortCurrent = nil
             cancelRequested = false
+            purgeAllAfterExport = false
             activeSessionID = UUID()
+        } else if excludedDirectories.isEmpty {
+            // Device lock / full cleanup requested while an export is still unwinding:
+            // purge every idle session as soon as the worker finishes.
+            purgeAllAfterExport = true
         }
         stateLock.unlock()
 
         abort?()
         if !exporting {
             let base = baseTemp
+            let excludedPaths = Set(excludedDirectories.map { $0.standardizedFileURL.path })
             workerQueue.async {
                 if let sessionDir = sessionDir, VaultPaths.isInside(sessionDir, directory: base) {
                     try? FileManager.default.removeItem(at: sessionDir)
                 }
-                SecureFileStore.removeContents(of: base)
+                if excludedPaths.isEmpty {
+                    SecureFileStore.removeContents(of: base)
+                } else {
+                    let fm = FileManager.default
+                    guard let children = try? fm.contentsOfDirectory(
+                        at: base,
+                        includingPropertiesForKeys: nil,
+                        options: []
+                    ) else { return }
+                    for child in children where !excludedPaths.contains(child.standardizedFileURL.path) {
+                        try? fm.removeItem(at: child)
+                    }
+                }
             }
         }
     }
@@ -340,16 +369,20 @@ final class ArchiveExporter {
         }
     }
 
-    private func clearActive(sessionID: UUID) {
+    private func clearActive(sessionID: UUID) -> Bool {
         stateLock.lock()
+        var purgeAll = false
         if activeSessionID == sessionID {
             isExporting = false
             activeSessionDirectory = nil
             abortCurrent = nil
             cancelRequested = false
+            purgeAll = purgeAllAfterExport
+            purgeAllAfterExport = false
             activeSessionID = UUID()
         }
         stateLock.unlock()
+        return purgeAll
     }
 
     private func report(_ progress: @escaping (Double, String) -> Void, fraction: Double, message: String) {

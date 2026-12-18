@@ -55,6 +55,9 @@ final class AppModel: NSObject, ObservableObject {
     /// finish reading the archive, while `finishShare` and unlock cleanup must not erase
     /// them early.
     private var deferredShares: [UUID: ExportShareRequest] = [:]
+    private var deferredShareDirectories: Set<URL> {
+        Set(deferredShares.values.map { $0.sessionDirectory })
+    }
     /// True while the disguise calculator shows a non-idle value (for example a partially
     /// typed unlock candidate). The app-switcher snapshot is covered only in that case.
     private var calculatorHasActiveInput = false
@@ -271,8 +274,7 @@ final class AppModel: NSObject, ObservableObject {
         calculatorHasActiveInput = false
         screen = .vault
         UIApplication.shared.isIdleTimerDisabled = false
-        let deferredDirectories = Set(deferredShares.values.map { $0.sessionDirectory })
-        exporter.cleanupIdleTempDirectories(excluding: deferredDirectories)
+        exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
@@ -433,6 +435,9 @@ final class AppModel: NSObject, ObservableObject {
             isCovered = true
             PrivacyShield.shared.show()
         }
+        // Device lock is an immediate-erase boundary: do not keep a deferred share archive
+        // alive past protected-data loss.
+        deferredShares.removeAll()
         hardLock()
     }
 
@@ -471,7 +476,7 @@ final class AppModel: NSObject, ObservableObject {
             shareRequest = nil
             exportProgress = nil
             if !deferExporterCleanup {
-                exporter.cancelAndCleanup()
+                exporter.cancelAndCleanup(excluding: deferredShareDirectories)
             }
         }
         categoryFocusRequest = nil
@@ -510,8 +515,8 @@ final class AppModel: NSObject, ObservableObject {
         SecureFileStore.removeContents(of: paths.viewerTempDirectory)
         SecureFileStore.removeContents(of: paths.stagingDirectory)
         if !preservingActiveShare && !skipExporterCleanup {
-            exporter.cancelAndCleanup()
-            exporter.cleanupIdleTempDirectories()
+            exporter.cancelAndCleanup(excluding: deferredShareDirectories)
+            exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
         }
         repository.cleanupTransientDirectories()
     }
@@ -716,7 +721,7 @@ final class AppModel: NSObject, ObservableObject {
         if let progress = exportProgress {
             exportProgress = ExportProgressInfo(fraction: progress.fraction, message: "正在取消导出…")
         }
-        exporter.cancelAndCleanup()
+        exporter.cancelAndCleanup(excluding: deferredShareDirectories)
     }
 
     /// Called both by the share sheet completion handler and when the sheet disappears.
