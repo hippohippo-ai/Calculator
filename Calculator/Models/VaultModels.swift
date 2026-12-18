@@ -98,7 +98,8 @@ struct VaultItem: Identifiable, Codable, Hashable {
     /// Random UUID file name (with `.vltthumb` suffix) inside `.VaultData/thumbnails/`.
     var thumbnailFileName: String?
     var folderID: UUID
-    let fileSize: Int64
+    /// Size of the currently displayed blob (edited copy when present).
+    var fileSize: Int64
     let createdAt: Date
     /// Set when the item is moved to Recently Deleted; nil while it is in the gallery.
     var deletedAt: Date?

@@ -440,6 +440,7 @@ final class CameraService: ObservableObject {
     }
 
     private func stopSessionResources(runID: Int, session: AVCaptureSession) {
+        audioProcessor?.setForwarding(false)
         let outputs = activeVideoOutputs
         let audioOutput = activeAudioOutput
         sessionQueue.async { [weak self] in
@@ -725,6 +726,9 @@ final class CameraService: ObservableObject {
             let outputURL = paths.cameraWorkDirectory.appendingPathComponent("\(base).mp4")
             processor.startRecording(outputURL: outputURL, codec: config.codec, includeAudio: includeAudio)
         }
+        if includeAudio {
+            audioProcessor?.setForwarding(true)
+        }
 
         if config.hapticsEnabled {
             CameraFeedback.recordingStarted()
@@ -740,6 +744,7 @@ final class CameraService: ObservableObject {
     private func stopRecordingInternal(triggerHaptic: Bool) {
         guard isRecording else { return }
         isRecording = false
+        audioProcessor?.setForwarding(false)
         if triggerHaptic, currentConfiguration?.hapticsEnabled == true {
             CameraFeedback.recordingStopped()
         }
@@ -755,6 +760,9 @@ final class CameraService: ObservableObject {
     private func resolveRecordingStream(lens: CameraLens, outcome: RecordingOutcome, runID: Int) {
         guard isCurrentRun(runID) else { return }
         guard recordingStreams.remove(lens) != nil else { return }
+        if recordingStreams.isEmpty {
+            audioProcessor?.setForwarding(false)
+        }
 
         switch outcome {
         case .failed(let error):
@@ -775,6 +783,7 @@ final class CameraService: ObservableObject {
     private func handleRecordingStreamFailureIfNeeded(_ error: CameraError) {
         guard case .running = state, isRecording, recordingStreams.isEmpty else { return }
         isRecording = false
+        audioProcessor?.setForwarding(false)
         if case .cancelled = error {
             return
         }

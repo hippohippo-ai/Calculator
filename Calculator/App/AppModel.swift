@@ -50,6 +50,9 @@ final class AppModel: NSObject, ObservableObject {
 
     private var importTask: Task<Void, Never>?
     private var exportCancelled = false
+    /// True while the disguise calculator shows a non-idle value (for example a partially
+    /// typed unlock candidate). The app-switcher snapshot is covered only in that case.
+    private var calculatorHasActiveInput = false
     private let passwordWorkQueue = DispatchQueue(label: "com.discreetvault.security.password", qos: .userInitiated)
     /// Invalidates in-flight password checks and Face ID prompts after a lock or unlock.
     private var unlockSessionID = UUID()
@@ -260,6 +263,7 @@ final class AppModel: NSObject, ObservableObject {
         vaultEpoch = UUID()
         let epoch = vaultEpoch
         alert = nil
+        calculatorHasActiveInput = false
         screen = .vault
         UIApplication.shared.isIdleTimerDisabled = false
         exporter.cleanupIdleTempDirectories()
@@ -362,28 +366,56 @@ final class AppModel: NSObject, ObservableObject {
         hardLock()
     }
 
-    @objc private func handleWillResignActive() {
-        isCovered = true
-        PrivacyShield.shared.show()
+    /// The calculator is the disguise screen and contains no vault content. Keeping it
+    /// visible in the app switcher avoids a suspicious all-black card, unless it currently
+    /// shows an active/partial calculation that could reveal a typed unlock candidate.
+    /// Vault, camera and an active share sheet always get the opaque privacy cover.
+    private var shouldApplyPrivacyCover: Bool {
+        screen != .calculator || shareRequest != nil || calculatorHasActiveInput
+    }
 
-        // Our own just-in-time TCC prompts and photo-deletion confirmation make the app
-        // resign active. Keep the session alive for those short system sheets; the privacy
-        // overlay above still hides all app content. Backgrounding / locking always hard-locks.
+    private var hasActiveShareSheet: Bool {
+        shareRequest != nil && exportProgress == nil
+    }
+
+    /// Called by `CalculatorView` as its display/operation changes so backgrounding can
+    /// cover partially typed unlock input without blacking out an idle calculator.
+    func setCalculatorActiveInput(_ active: Bool) {
+        calculatorHasActiveInput = active
+    }
+
+    @objc private func handleWillResignActive() {
+        if shouldApplyPrivacyCover {
+            isCovered = true
+            PrivacyShield.shared.show()
+        }
+
+        // Our own just-in-time TCC prompts, photo-deletion confirmation and Face ID sheets
+        // make the app resign active. Keep the session alive for those short system sheets;
+        // the privacy overlay above still hides any vault/camera content. Backgrounding /
+        // locking always hard-locks.
         if SystemUIGuard.shared.isActive {
             return
         }
-        hardLock()
+        // When the user hands an exported file to another app, resigning active must not
+        // erase the archive before the receiver reads it. Lock the vault behind the
+        // calculator but keep the active share session until it finishes or disappears.
+        hardLock(preservingActiveShare: hasActiveShareSheet)
     }
 
     @objc private func handleDidEnterBackground() {
-        isCovered = true
-        PrivacyShield.shared.show()
-        hardLock()
+        if shouldApplyPrivacyCover {
+            isCovered = true
+            PrivacyShield.shared.show()
+        }
+        hardLock(preservingActiveShare: hasActiveShareSheet)
     }
 
     @objc private func handleProtectedDataUnavailable() {
-        isCovered = true
-        PrivacyShield.shared.show()
+        if shouldApplyPrivacyCover {
+            isCovered = true
+            PrivacyShield.shared.show()
+        }
         hardLock()
     }
 
@@ -395,8 +427,11 @@ final class AppModel: NSObject, ObservableObject {
     /// Immediately hides the vault/camera behind the calculator, stops and saves any
     /// recording, destroys the camera session, cancels imports/exports and locks the vault.
     /// The vault master key is dropped only after camera saves/imports have drained, so a
-    /// recording in progress is safely encrypted rather than lost.
-    private func hardLock() {
+    /// recording in progress is safely encrypted rather than lost. When
+    /// `preservingActiveShare` is true, the finished export archive is retained only until
+    /// the system share sheet completes and calls `finishShare(_:)`.
+    private func hardLock(preservingActiveShare: Bool = false) {
+        let keepActiveShare = preservingActiveShare && hasActiveShareSheet
         SystemUIGuard.shared.cancelAll()
         unlockSessionID = UUID()
         activeFaceIDRequestID = nil
@@ -408,21 +443,24 @@ final class AppModel: NSObject, ObservableObject {
         importTask?.cancel()
         importTask = nil
         alert = nil
-        shareRequest = nil
+        if !keepActiveShare {
+            shareRequest = nil
+            exporter.cancelAndCleanup()
+            exportProgress = nil
+        }
         categoryFocusRequest = nil
         importProgress = nil
-        exportProgress = nil
-        exporter.cancelAndCleanup()
 
         vaultEpoch = UUID()
         let lockEpoch = vaultEpoch
         let cameraBusy = (screen == .camera) || cameraService.isBusy
         isStoppingCamera = false
         screen = .calculator
+        calculatorHasActiveInput = false
         calculatorResetID = UUID()
 
         guard cameraBusy else {
-            finishHardLockCleanup()
+            finishHardLockCleanup(preservingActiveShare: keepActiveShare)
             return
         }
 
@@ -436,17 +474,19 @@ final class AppModel: NSObject, ObservableObject {
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                 }
                 guard let self = self, self.vaultEpoch == lockEpoch else { return }
-                self.finishHardLockCleanup()
+                self.finishHardLockCleanup(preservingActiveShare: keepActiveShare)
             }
         }
     }
 
-    private func finishHardLockCleanup() {
+    private func finishHardLockCleanup(preservingActiveShare: Bool = false) {
         repository.lock()
         SecureFileStore.removeContents(of: paths.viewerTempDirectory)
         SecureFileStore.removeContents(of: paths.stagingDirectory)
-        exporter.cancelAndCleanup()
-        exporter.cleanupIdleTempDirectories()
+        if !preservingActiveShare {
+            exporter.cancelAndCleanup()
+            exporter.cleanupIdleTempDirectories()
+        }
         repository.cleanupTransientDirectories()
     }
 
@@ -624,11 +664,15 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     /// Cancels an in-flight export. The exporter aborts 7z immediately, ZIP stops at its
-    /// next cancellation check, and all temporary decrypted files are erased.
+    /// next entry check, and all temporary decrypted files are erased. The progress
+    /// overlay stays visible until the worker confirms cancellation, so a new export can
+    /// never race the exporter's busy guard.
     func cancelExport() {
-        guard exportProgress != nil else { return }
+        guard exportProgress != nil, !exportCancelled else { return }
         exportCancelled = true
-        exportProgress = nil
+        if let progress = exportProgress {
+            exportProgress = ExportProgressInfo(fraction: progress.fraction, message: "正在取消导出…")
+        }
         exporter.cancelAndCleanup()
     }
 

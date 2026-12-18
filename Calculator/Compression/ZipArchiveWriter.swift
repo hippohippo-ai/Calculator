@@ -1,8 +1,10 @@
 import Foundation
 import ZipArchive
 
-enum ZipArchiveWriteError: LocalizedError {
+enum ZipArchiveWriteError: LocalizedError, Equatable {
     case emptyArchive
+    case openFailed
+    case cancelled
     case failed
     case missingOutput
 
@@ -10,6 +12,10 @@ enum ZipArchiveWriteError: LocalizedError {
         switch self {
         case .emptyArchive:
             return "没有可打包的内容。"
+        case .openFailed:
+            return "无法创建 ZIP 归档流。"
+        case .cancelled:
+            return "导出已取消。"
         case .failed:
             return "创建加密 ZIP 失败。"
         case .missingOutput:
@@ -19,41 +25,110 @@ enum ZipArchiveWriteError: LocalizedError {
 }
 
 /// Creates an AES-encrypted ZIP from the protected staging tree using `SSZipArchive`.
-/// Levels/files are recursively collected by the library; an explicit entry count guard
-/// prevents reporting success for a truly empty directory.
+/// Entries are written one by one so cancellation can stop between files and explicit
+/// folder entries preserve empty folders from the export plan.
 enum ZipArchiveWriter {
     static func write(
         stagingDirectory: URL,
         archiveURL: URL,
         password: String,
+        shouldCancel: () -> Bool,
         progress: @escaping (Double) -> Void
     ) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: archiveURL.path) {
             try fm.removeItem(at: archiveURL)
         }
-        let subpaths = (try? fm.subpathsOfDirectory(atPath: stagingDirectory.path)) ?? []
-        guard !subpaths.isEmpty else {
+        if shouldCancel() {
+            throw ZipArchiveWriteError.cancelled
+        }
+        guard let enumerator = fm.enumerator(
+            at: stagingDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
             throw ZipArchiveWriteError.emptyArchive
         }
 
-        let success = SSZipArchive.createZipFile(
-            atPath: archiveURL.path,
-            withContentsOfDirectory: stagingDirectory.path,
-            keepParentDirectory: false,
-            compressionLevel: -1,
-            password: password,
-            aes: true,
-            progressHandler: { entryNumber, total in
-                guard total > 0 else { return }
-                let fraction = Double(entryNumber) / Double(total)
-                progress(min(max(fraction, 0.0), 1.0))
+        let rootPath = stagingDirectory.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        var directoryEntries: [(url: URL, relativePath: String)] = []
+        var fileEntries: [(url: URL, relativePath: String)] = []
+
+        for case let url as URL in enumerator {
+            let fullPath = url.standardizedFileURL.path
+            guard fullPath.hasPrefix(prefix) else { continue }
+            let relativePath = String(fullPath.dropFirst(prefix.count))
+            guard !relativePath.isEmpty else { continue }
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDirectory {
+                let children = (try? fm.contentsOfDirectory(atPath: fullPath)) ?? []
+                if children.isEmpty {
+                    directoryEntries.append((url, relativePath))
+                }
+            } else {
+                fileEntries.append((url, relativePath))
             }
-        )
-        guard success else {
+        }
+
+        directoryEntries.sort { $0.relativePath < $1.relativePath }
+        fileEntries.sort { $0.relativePath < $1.relativePath }
+        let total = directoryEntries.count + fileEntries.count
+        guard total > 0 else {
+            throw ZipArchiveWriteError.emptyArchive
+        }
+
+        let archive = SSZipArchive(path: archiveURL.path)
+        guard archive.open() else {
+            throw ZipArchiveWriteError.openFailed
+        }
+
+        var processed = 0
+        do {
+            for entry in directoryEntries {
+                if shouldCancel() {
+                    throw ZipArchiveWriteError.cancelled
+                }
+                // `writeFolder` appends the trailing slash itself.
+                guard archive.writeFolder(
+                    atPath: entry.url.path,
+                    withFolderName: entry.relativePath,
+                    withPassword: password
+                ) else {
+                    throw ZipArchiveWriteError.failed
+                }
+                processed += 1
+                progress(Double(processed) / Double(total))
+            }
+
+            for entry in fileEntries {
+                if shouldCancel() {
+                    throw ZipArchiveWriteError.cancelled
+                }
+                guard archive.writeFile(
+                    atPath: entry.url.path,
+                    withFileName: entry.relativePath,
+                    compressionLevel: -1,
+                    password: password,
+                    aes: true
+                ) else {
+                    throw ZipArchiveWriteError.failed
+                }
+                processed += 1
+                progress(Double(processed) / Double(total))
+            }
+        } catch {
+            _ = archive.close()
+            try? fm.removeItem(at: archiveURL)
+            throw error
+        }
+
+        guard archive.close() else {
             try? fm.removeItem(at: archiveURL)
             throw ZipArchiveWriteError.failed
         }
+
         let attributes = try? fm.attributesOfItem(atPath: archiveURL.path)
         let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
         guard fm.fileExists(atPath: archiveURL.path), size > 0 else {

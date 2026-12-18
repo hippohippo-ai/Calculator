@@ -189,6 +189,7 @@ final class ArchiveExporter {
                         stagingDirectory: stagingDir,
                         archiveURL: archiveURL,
                         password: password,
+                        shouldCancel: { self.isCancelled(sessionID: sessionID) },
                         progress: { relay.update($0) }
                     )
                 case .sevenZip:
@@ -218,8 +219,10 @@ final class ArchiveExporter {
                 result = .success(request)
             } catch {
                 try? fm.removeItem(at: stagingDir)
+                let zipCancelled = (error as? ZipArchiveWriteError) == .cancelled
                 let wasCancelled = self.isCancelled(sessionID: sessionID)
                     || (error as? ArchiveExportError)?.isCancellation == true
+                    || zipCancelled
                 self.clearActive(sessionID: sessionID)
                 try? fm.removeItem(at: sessionDir)
                 if wasCancelled {

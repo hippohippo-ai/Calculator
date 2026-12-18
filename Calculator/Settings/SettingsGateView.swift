@@ -94,22 +94,24 @@ struct SettingsGateView: View {
                                     .foregroundColor(AppTheme.tertiaryLabel)
                                     .fixedSize(horizontal: false, vertical: true)
 
-                                HStack(spacing: 8) {
-                                    ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
-                                        Button {
-                                            append(symbol)
-                                        } label: {
-                                            Text(symbol)
-                                                .font(.system(size: 18, weight: .semibold))
-                                                .foregroundColor(AppTheme.label)
-                                                .frame(maxWidth: .infinity)
-                                                .frame(height: 40)
-                                                .background(AppTheme.elevated)
-                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                if !appModel.isLegacyGalleryPassword {
+                                    HStack(spacing: 8) {
+                                        ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
+                                            Button {
+                                                append(symbol)
+                                            } label: {
+                                                Text(symbol)
+                                                    .font(.system(size: 18, weight: .semibold))
+                                                    .foregroundColor(AppTheme.label)
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(height: 40)
+                                                    .background(AppTheme.elevated)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(isVerifying || password.count >= maxLength)
+                                            .accessibilityLabel(operatorAccessibilityLabel(symbol))
                                         }
-                                        .buttonStyle(.plain)
-                                        .disabled(isVerifying || password.count >= maxLength)
-                                        .accessibilityLabel(operatorAccessibilityLabel(symbol))
                                     }
                                 }
                             }
@@ -189,7 +191,7 @@ struct SettingsGateView: View {
     }
 
     private func append(_ symbol: String) {
-        guard password.count < maxLength else { return }
+        guard !appModel.isLegacyGalleryPassword, password.count < maxLength else { return }
         password = PasswordPolicy.normalizeGalleryInput(password + symbol, maxLength: maxLength)
         errorMessage = nil
     }

@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 enum PhotoLibraryImportService {
     private struct StagedCopy {
         let fileURL: URL
+        let liveVideoURL: URL?
         let displayName: String
         let creationDate: Date?
         let directory: URL
@@ -66,6 +67,7 @@ enum PhotoLibraryImportService {
                 let item = try await importViaRepository(
                     repository: repository,
                     sourceURL: stagedCopy.fileURL,
+                    liveVideoURL: stagedCopy.liveVideoURL,
                     originalName: stagedCopy.displayName,
                     mediaKind: kind,
                     lensTag: nil,
@@ -91,20 +93,39 @@ enum PhotoLibraryImportService {
     // MARK: - Staging
 
     private static func stageItem(provider: NSItemProvider, stagingRoot: URL) async throws -> StagedCopy? {
-        guard let typeIdentifier = preferredTypeIdentifier(for: provider) else {
-            return nil
-        }
-        // Resolve the extension before entering the @Sendable loadFileRepresentation
-        // closure so the non-Sendable NSItemProvider itself is never captured there.
-        let providerExtension = provider.registeredTypeIdentifiers
-            .compactMap { UTType($0)?.preferredFilenameExtension }
-            .first ?? "bin"
         let fm = FileManager.default
         try SecureFileStore.createDirectory(at: stagingRoot)
         let directory = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try SecureFileStore.createDirectory(at: directory)
 
         do {
+            // System Live Photos: load the paired object (no library permission) and
+            // write both its still image and paired movie resource into staging.
+            let isLivePhotoProvider = provider.canLoadObject(ofClass: PHLivePhoto.self)
+            if isLivePhotoProvider {
+                if let liveCopy = try? await stageLivePhoto(provider: provider, directory: directory) {
+                    if Task.isCancelled {
+                        try? fm.removeItem(at: liveCopy.directory)
+                        return nil
+                    }
+                    return liveCopy
+                }
+                // The provider advertised a Live Photo but the paired resources could not
+                // be extracted. Remove partial files and fall back to the still image rather
+                // than the paired movie so the photo is not lost.
+                try? fm.removeItem(at: directory)
+                try SecureFileStore.createDirectory(at: directory)
+            }
+
+            guard let typeIdentifier = preferredTypeIdentifier(for: provider, imageFirst: isLivePhotoProvider) else {
+                try? fm.removeItem(at: directory)
+                return nil
+            }
+            // Resolve the extension from the type identifier actually loaded. The first
+            // registered identifier may belong to another representation (for example an
+            // image UTI when the movie representation was chosen).
+            let providerExtension = UTType(typeIdentifier)?.preferredFilenameExtension ?? "bin"
+
             let staged = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<StagedCopy?, Error>) in
                 provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
                     if let error = error {
@@ -123,6 +144,10 @@ enum PhotoLibraryImportService {
                     }
                 }
             }
+            if Task.isCancelled {
+                try? fm.removeItem(at: directory)
+                return nil
+            }
             if staged == nil {
                 try? fm.removeItem(at: directory)
             }
@@ -131,6 +156,74 @@ enum PhotoLibraryImportService {
             try? fm.removeItem(at: directory)
             throw error
         }
+    }
+
+    private static func stageLivePhoto(provider: NSItemProvider, directory: URL) async throws -> StagedCopy? {
+        let loaded: PHLivePhoto? = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PHLivePhoto?, Error>) in
+            provider.loadObject(ofClass: PHLivePhoto.self) { object, error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: object as? PHLivePhoto)
+                }
+            }
+        }
+        guard let livePhoto = loaded else { return nil }
+
+        let resources = PHAssetResource.assetResources(for: livePhoto)
+        guard let photoResource = resources.first(where: { $0.type == .fullSizePhoto })
+                ?? resources.first(where: { $0.type == .photo }),
+              let videoResource = resources.first(where: { $0.type == .fullSizePairedVideo })
+                ?? resources.first(where: { $0.type == .pairedVideo }) else {
+            return nil
+        }
+
+        let rawName = photoResource.originalFilename
+        var safeName = FileNames.sanitizedFileName(rawName.isEmpty ? "LivePhoto" : rawName, fallback: "LivePhoto")
+        if (safeName as NSString).pathExtension.isEmpty {
+            let ext = UTType(photoResource.uniformTypeIdentifier)?.preferredFilenameExtension ?? "heic"
+            safeName = "\(safeName).\(ext)"
+        }
+        let stem = (safeName as NSString).deletingPathExtension
+        let photoURL = directory.appendingPathComponent(safeName)
+        let videoURL = directory.appendingPathComponent("\(stem)_Live.mov")
+
+        try await writeAssetResource(photoResource, to: photoURL)
+        try await writeAssetResource(videoResource, to: videoURL)
+        try validateStagedFile(at: photoURL)
+        try validateStagedFile(at: videoURL)
+
+        return StagedCopy(
+            fileURL: photoURL,
+            liveVideoURL: videoURL,
+            displayName: safeName,
+            creationDate: nil,
+            directory: directory
+        )
+    }
+
+    private static func writeAssetResource(_ resource: PHAssetResource, to url: URL) async throws {
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            }
+        }
+    }
+
+    private static func validateStagedFile(at url: URL) throws {
+        let fm = FileManager.default
+        let attributes = try? fm.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            throw ImportError.emptyFile
+        }
+        try SecureFileStore.setCompleteProtection(at: url)
     }
 
     private static func copyIntoStaging(source: URL, providerExtension: String, directory: URL) throws -> StagedCopy {
@@ -149,18 +242,26 @@ enum PhotoLibraryImportService {
         try SecureFileStore.copyProtected(from: source, to: destination)
         return StagedCopy(
             fileURL: destination,
+            liveVideoURL: nil,
             displayName: safeName,
             creationDate: creationDate,
             directory: directory
         )
     }
 
-    private static func preferredTypeIdentifier(for provider: NSItemProvider) -> String? {
+    private static func preferredTypeIdentifier(for provider: NSItemProvider, imageFirst: Bool = false) -> String? {
         let identifiers = provider.registeredTypeIdentifiers
-        if let movie = identifiers.first(where: { UTType($0)?.conforms(to: .movie) == true }) {
+        let movie = identifiers.first(where: { UTType($0)?.conforms(to: .movie) == true })
+        let image = identifiers.first(where: { UTType($0)?.conforms(to: .image) == true })
+        // A Live Photo provider also exposes its paired movie; when the paired resources
+        // cannot be extracted, prefer the still image over importing the movie alone.
+        if imageFirst, let image = image {
+            return image
+        }
+        if let movie = movie {
             return movie
         }
-        if let image = identifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) {
+        if let image = image {
             return image
         }
         return identifiers.first
@@ -171,6 +272,7 @@ enum PhotoLibraryImportService {
     private static func importViaRepository(
         repository: VaultRepository,
         sourceURL: URL,
+        liveVideoURL: URL?,
         originalName: String,
         mediaKind: VaultMediaKind,
         lensTag: String?,
@@ -184,7 +286,8 @@ enum PhotoLibraryImportService {
                 source: .photoLibrary,
                 folderID: nil,
                 lensTag: lensTag,
-                recordedAt: recordedAt
+                recordedAt: recordedAt,
+                liveVideoURL: liveVideoURL
             ) { result in
                 continuation.resume(with: result)
             }

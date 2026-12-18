@@ -1241,24 +1241,12 @@ struct VaultHomeView: View {
                 if let id = openedFolderID, affectedFolderIDs.contains(id) {
                     openedFolderID = nil
                 }
-                if !itemIDs.isEmpty {
-                    repo.moveItemsToTrash(ids: itemIDs) { result in
-                        if case .failure(let error) = result {
-                            model.alert = AppAlert(
-                                title: "删除失败",
-                                message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                            )
-                        }
-                    }
-                }
-                for folderID in affectedFolderIDs {
-                    repo.deleteFolder(id: folderID) { result in
-                        if case .failure(let error) = result {
-                            model.alert = AppAlert(
-                                title: "删除失败",
-                                message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                            )
-                        }
+                repo.deleteSelection(itemIDs: itemIDs, folderIDs: affectedFolderIDs) { result in
+                    if case .failure(let error) = result {
+                        model.alert = AppAlert(
+                            title: "删除失败",
+                            message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                        )
                     }
                 }
             },

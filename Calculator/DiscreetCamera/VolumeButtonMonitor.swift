@@ -21,6 +21,7 @@ final class VolumeButtonMonitor {
 
     private let audioSession = AVAudioSession.sharedInstance()
     private var volumeObservation: NSKeyValueObservation?
+    private var routeChangeObserver: NSObjectProtocol?
 
     private(set) var isActive = false
 
@@ -36,6 +37,7 @@ final class VolumeButtonMonitor {
     private var previousCategoryMode: AVAudioSession.Mode?
     private var previousCategoryOptions: AVAudioSession.CategoryOptions?
     private var lastObservedVolume: Float = 0.0
+    private var lastKnownCategory: AVAudioSession.Category?
     private var lastTriggerAt = Date.distantPast
     private var suppressUntil = Date.distantPast
     private var activationEpoch = 0
@@ -55,10 +57,23 @@ final class VolumeButtonMonitor {
                 self?.processVolumeChange(newValue: newValue, oldValue: oldValue)
             }
         }
+        // Adding a microphone input switches the capture session to `.playAndRecord`
+        // (usually after the initial activation guard has expired) and can briefly lower
+        // outputVolume. Treat that route/category transition as baseline churn, not a press.
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: audioSession,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleRouteChange()
+        }
     }
 
     deinit {
         volumeObservation?.invalidate()
+        if let routeChangeObserver = routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
     }
 
     // MARK: - View attachment
@@ -110,6 +125,7 @@ final class VolumeButtonMonitor {
         // to media volume without interrupting other apps' audio, and the hidden
         // MPVolumeView suppresses the system volume HUD.
         activateAudioSessionIfNeeded()
+        lastKnownCategory = audioSession.category
 
         if needsInitialRaise {
             let epoch = activationEpoch
@@ -129,6 +145,7 @@ final class VolumeButtonMonitor {
         onVolumeDown = nil
         needsInitialRaise = false
         hasAppliedInitialRaise = false
+        lastKnownCategory = nil
 
         let epoch = activationEpoch
         setSystemVolume(originalVolume, retriesLeft: 6, epoch: epoch)
@@ -187,10 +204,27 @@ final class VolumeButtonMonitor {
 
     // MARK: - KVO processing
 
+    private func handleRouteChange() {
+        guard isActive else { return }
+        lastObservedVolume = audioSession.outputVolume
+        suppressUntil = max(suppressUntil, Date().addingTimeInterval(0.6))
+    }
+
     private func processVolumeChange(newValue: Float, oldValue: Float?) {
         let previous = oldValue ?? lastObservedVolume
         lastObservedVolume = newValue
-        guard isActive else { return }
+        guard isActive else {
+            lastKnownCategory = audioSession.category
+            return
+        }
+
+        let category = audioSession.category
+        if let knownCategory = lastKnownCategory, knownCategory != category {
+            lastKnownCategory = category
+            suppressUntil = max(suppressUntil, Date().addingTimeInterval(0.6))
+            return
+        }
+        lastKnownCategory = category
 
         let now = Date()
         guard now >= suppressUntil else { return }

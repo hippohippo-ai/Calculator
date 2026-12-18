@@ -18,7 +18,7 @@ struct PhotoPickerView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
-        configuration.filter = .any(of: [.images, .videos])
+        configuration.filter = .any(of: [.images, .livePhotos, .videos])
         configuration.selectionLimit = 0
         configuration.selection = .ordered
         configuration.preferredAssetRepresentationMode = .current

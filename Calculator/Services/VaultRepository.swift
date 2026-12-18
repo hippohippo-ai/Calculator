@@ -315,6 +315,18 @@ final class VaultRepository: ObservableObject {
         performWorkerOperation({ repo in try repo.deleteFolderLocked(id: id) }, completion: completion)
     }
 
+    /// Deletes selected non-default folders and moves selected files into Recently Deleted
+    /// in one index transaction, avoiding one encrypted index rewrite per folder.
+    func deleteSelection(
+        itemIDs: Set<UUID>,
+        folderIDs: Set<UUID>,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) {
+        performWorkerOperation({ repo in
+            try repo.deleteSelectionLocked(itemIDs: itemIDs, folderIDs: folderIDs)
+        }, completion: completion)
+    }
+
     func moveItem(
         id: UUID,
         toFolderID: UUID,
@@ -846,6 +858,7 @@ final class VaultRepository: ObservableObject {
             thumbnailName = generated
         }
 
+        let metadata = ThumbnailGenerator.extractMetadata(for: sourceURL, mediaKind: mediaKind)
         let attributes = try? fm.attributesOfItem(atPath: sourceURL.path)
         let fileSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
         let targetFolderID = resolveFolderIDLocked(folderID, category: category, index: &workingIndex)
@@ -862,9 +875,9 @@ final class VaultRepository: ObservableObject {
             createdAt: recordedAt,
             source: source,
             lensTag: lensTag,
-            durationSeconds: nil,
-            pixelWidth: nil,
-            pixelHeight: nil,
+            durationSeconds: metadata.durationSeconds,
+            pixelWidth: metadata.pixelWidth,
+            pixelHeight: metadata.pixelHeight,
             liveVideoFileName: liveVideoName,
             liveVideoFileExtension: liveVideoExtension
         )
@@ -917,6 +930,7 @@ final class VaultRepository: ObservableObject {
             var updated = existing
             updated.editedFileName = newBlobName
             updated.editedFileExtension = normalizedExtension
+            updated.fileSize = Int64(imageData.count)
             updated.thumbnailFileName = thumbName
             workingIndex.items[position] = updated
             index = workingIndex
@@ -965,6 +979,8 @@ final class VaultRepository: ObservableObject {
 
         do {
             try VaultCrypto.decryptFile(at: originalURL, to: stagingURL, using: key)
+            let originalAttributes = try? fm.attributesOfItem(atPath: stagingURL.path)
+            let originalSize = (originalAttributes?[.size] as? NSNumber)?.int64Value ?? existing.fileSize
             let thumbName = makeEncryptedThumbnailLocked(for: stagingURL, mediaKind: .photo, key: key)
             if let thumbName = thumbName {
                 createdThumbURL = paths.thumbnailsDirectory.appendingPathComponent(thumbName)
@@ -973,6 +989,7 @@ final class VaultRepository: ObservableObject {
             var updated = existing
             updated.editedFileName = nil
             updated.editedFileExtension = nil
+            updated.fileSize = originalSize
             updated.thumbnailFileName = thumbName
             workingIndex.items[position] = updated
             index = workingIndex
@@ -1105,6 +1122,39 @@ final class VaultRepository: ObservableObject {
         for position in workingIndex.items.indices where workingIndex.items[position].folderID == id && !workingIndex.items[position].isTrashed {
             workingIndex.items[position].deletedAt = now
         }
+        index = workingIndex
+        do {
+            try saveIndexLocked()
+        } catch {
+            index = previousIndex
+            throw error
+        }
+        publishLocked()
+    }
+
+    private func deleteSelectionLocked(itemIDs: Set<UUID>, folderIDs: Set<UUID>, now: Date = Date()) throws {
+        guard masterKey != nil, var workingIndex = index else {
+            throw VaultRepositoryError.locked
+        }
+        let deletableFolderIDs = Set(
+            workingIndex.folders
+                .filter { folderIDs.contains($0.id) && !$0.isDefault }
+                .map { $0.id }
+        )
+        guard !itemIDs.isEmpty || !deletableFolderIDs.isEmpty else { return }
+
+        let previousIndex = workingIndex
+        workingIndex.folders.removeAll { deletableFolderIDs.contains($0.id) }
+        var changed = !deletableFolderIDs.isEmpty
+        for position in workingIndex.items.indices {
+            let item = workingIndex.items[position]
+            guard !item.isTrashed else { continue }
+            if itemIDs.contains(item.id) || deletableFolderIDs.contains(item.folderID) {
+                workingIndex.items[position].deletedAt = now
+                changed = true
+            }
+        }
+        guard changed else { return }
         index = workingIndex
         do {
             try saveIndexLocked()
