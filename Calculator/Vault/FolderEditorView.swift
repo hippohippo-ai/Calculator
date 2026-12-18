@@ -303,7 +303,7 @@ struct MoveItemSheet: View {
     }
 }
 
-/// Sheet for renaming a single active file. Omitting the extension keeps the original one.
+/// Sheet for renaming a single active file. The original extension is always preserved.
 struct ItemRenameView: View {
     let item: VaultItem
     let repository: VaultRepository
@@ -332,7 +332,7 @@ struct ItemRenameView: View {
                 } header: {
                     Text("重命名「\(item.displayName)」")
                 } footer: {
-                    Text("若省略扩展名，将自动保留原文件扩展名。名称最多 120 个字符。")
+                    Text("系统会自动保留原文件扩展名，无需手动输入。名称最多 120 个字符。")
                 }
 
                 if let errorMessage = errorMessage {

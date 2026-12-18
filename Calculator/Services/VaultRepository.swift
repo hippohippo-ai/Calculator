@@ -333,8 +333,9 @@ final class VaultRepository: ObservableObject {
         }
     }
 
-    /// Renames a single active item. If the new name omits an extension, the original
-    /// extension is kept so system previews and export classification stay intact.
+    /// Renames a single active item. The original extension is always kept so system
+    /// previews and export classification stay intact; a dotted date or version number in
+    /// the new name is treated as part of the stem, not as a replacement extension.
     func renameItem(
         id: UUID,
         newName: String,
@@ -1147,12 +1148,32 @@ final class VaultRepository: ObservableObject {
 
         let existing = workingIndex.items[position]
         let originalExt = (existing.originalName as NSString).pathExtension
+        let editedExt = existing.isEdited
+            ? (existing.editedFileExtension ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        // The visible name uses the edited copy's extension, while `originalName` must
+        // keep the untouched original blob's extension so reverting an edit stays correct.
+        let visibleExt = editedExt.isEmpty ? originalExt : editedExt
         let candidateExt = (trimmed as NSString).pathExtension
-        let finalRawName: String
-        if candidateExt.isEmpty && !originalExt.isEmpty {
-            finalRawName = "\(trimmed).\(originalExt)"
+        let matchesVisibleExt = !visibleExt.isEmpty
+            && candidateExt.caseInsensitiveCompare(visibleExt) == .orderedSame
+        let matchesOriginalExt = !originalExt.isEmpty
+            && candidateExt.caseInsensitiveCompare(originalExt) == .orderedSame
+        let stem: String
+        if matchesVisibleExt || matchesOriginalExt {
+            // The user explicitly typed a known extension (ignoring case); keep one copy.
+            stem = (trimmed as NSString).deletingPathExtension
         } else {
+            // Dates or version numbers such as "2026.12.18" are part of the stem.
+            stem = trimmed
+        }
+        let preservedExt = originalExt.isEmpty ? editedExt : originalExt
+        let finalRawName: String
+        if preservedExt.isEmpty || stem.isEmpty {
             finalRawName = trimmed
+        } else {
+            // Always keep the extension so previews, export and EXIF stripping work.
+            finalRawName = "\(stem).\(preservedExt)"
         }
         let safeName = FileNames.sanitizedFileName(finalRawName, fallback: existing.originalName)
 

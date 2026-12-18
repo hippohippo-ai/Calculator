@@ -709,6 +709,10 @@ final class AppModel: NSObject, ObservableObject {
                 skipExporterCleanup: drain.skipExporterCleanup
             )
         }
+        // CameraService is idle now. If the expiration path already ran cleanup while the
+        // camera was still stopping, or another vault was unlocked during teardown, point
+        // the idle camera at the currently active profile.
+        cameraService.updatePaths(VaultPaths(profile: currentProfile))
         endCameraDrainBackgroundTask()
         if cameraDrain?.id == drainID {
             cameraDrain = nil
@@ -771,17 +775,26 @@ final class AppModel: NSObject, ObservableObject {
                 completion()
                 return
             }
-            self.deferredShares.removeValue(forKey: share.id)
             if immediate {
+                // Expiration handler path: delete synchronously on the calling thread so the
+                // background task can end at once, then update main-thread state on main.
                 self.exporter.cleanupSynchronously(share: share)
                 completion()
                 DispatchQueue.main.async { [weak self] in
+                    self?.deferredShares.removeValue(forKey: share.id)
                     self?.terminateProcessIfRequested()
                 }
             } else {
-                self.exporter.cleanup(share: share) {
-                    completion()
-                    self.terminateProcessIfRequested()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else {
+                        completion()
+                        return
+                    }
+                    self.deferredShares.removeValue(forKey: share.id)
+                    self.exporter.cleanup(share: share) {
+                        completion()
+                        self.terminateProcessIfRequested()
+                    }
                 }
             }
         }
