@@ -74,6 +74,28 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle(isOn: $settings.terminateOnLock) {
+                        HStack(spacing: 12) {
+                            IconBadge(systemName: "power", color: AppTheme.danger, size: 30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("锁屏或切后台保存后彻底退出")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(AppTheme.label)
+                                Text("开启后，在锁屏或离开应用时会自动保存进行中的拍摄、加密落盘并锁定图库，随后终止应用进程，下次打开为全新冷启动")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(AppTheme.secondaryLabel)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .tint(AppTheme.accent)
+                } header: {
+                    Text("后台锁定")
+                } footer: {
+                    Text("仅在停止录像、加密入库、刷新索引并释放密钥全部完成后才退出；未完成保存的原始拍摄会保留在受保护目录，并在下次解锁时自动恢复。仅建议用于个人自签或企业分发，App Store 版本请保持关闭。")
+                }
+
+                Section {
                     NavigationLink {
                         ChangePasswordView(kind: .gallery)
                     } label: {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SwiftUI
 import UIKit
 import Combine
@@ -65,6 +66,23 @@ final class AppModel: NSObject, ObservableObject {
     private var calculatorHasActiveInput = false
     private var unlockAttemptInFlight = false
     private var cameraSessionProfile: VaultProfile = .primary
+    /// Single-instance camera drain state. A lock-screen transition fires both
+    /// willResignActive and didEnterBackground; the second call must reuse the first drain.
+    private struct CameraDrainSession {
+        let id: UUID
+        let epoch: UUID
+        var preservingActiveShare: Bool
+        var skipExporterCleanup: Bool
+        /// True after the background-task expiration path has already released keys and
+        /// cleaned temporary data; the stop callback still clears the session afterwards.
+        var cleanupDone: Bool
+        var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    }
+    private var cameraDrain: CameraDrainSession?
+    /// Set only by lock/background transitions when the user opted into terminating after
+    /// a complete save + vault lock. Cleared when the app becomes active again.
+    private var shouldTerminateAfterLockDrain = false
+    private var isTerminationScheduled = false
     private let unlockRateLimiter = UnlockRateLimiter()
     private let passwordWorkQueue = DispatchQueue(label: "com.discreetvault.security.password", qos: .userInitiated)
     /// Invalidates in-flight password checks and Face ID prompts after a lock or unlock.
@@ -498,7 +516,14 @@ final class AppModel: NSObject, ObservableObject {
         // app always shows a clean calculator. Keep the archive for a short grace period
         // so an external share target can finish reading it, then erase it in the
         // background task.
-        hardLock(preservingActiveShare: false, delayedShareToCleanup: activeShare)
+        // Only a real background/lock transition may terminate the process, and never
+        // while an external share is still using the archive grace period.
+        let allowExit = settings.terminateOnLock && activeShare == nil
+        hardLock(
+            preservingActiveShare: false,
+            delayedShareToCleanup: activeShare,
+            terminateAfterCleanup: allowExit
+        )
         if let activeShare = activeShare {
             scheduleDeferredShareCleanup(activeShare)
         }
@@ -510,12 +535,19 @@ final class AppModel: NSObject, ObservableObject {
             PrivacyShield.shared.show()
         }
         // Device lock is an immediate-erase boundary: do not keep a deferred share archive
-        // alive past protected-data loss.
+        // alive past protected-data loss. Erase deferred shares first so they cannot block
+        // the post-save termination decision.
         deferredShares.removeAll()
-        hardLock()
+        let allowExit = settings.terminateOnLock && !hasActiveShareSheet
+        if !allowExit {
+            shouldTerminateAfterLockDrain = false
+        }
+        hardLock(terminateAfterCleanup: allowExit)
     }
 
     @objc private func handleDidBecomeActive() {
+        // If the user returns before the save finishes, cancel any pending process exit.
+        shouldTerminateAfterLockDrain = false
         PrivacyShield.shared.hide()
         isCovered = false
     }
@@ -531,10 +563,18 @@ final class AppModel: NSObject, ObservableObject {
     /// scheduled background cleanup.
     private func hardLock(
         preservingActiveShare: Bool = false,
-        delayedShareToCleanup: ExportShareRequest? = nil
+        delayedShareToCleanup: ExportShareRequest? = nil,
+        terminateAfterCleanup: Bool = false
     ) {
         let keepActiveShare = preservingActiveShare && hasActiveShareSheet && delayedShareToCleanup == nil
         let deferExporterCleanup = delayedShareToCleanup != nil
+        if terminateAfterCleanup {
+            shouldTerminateAfterLockDrain = true
+        } else if delayedShareToCleanup != nil {
+            // An active share grace period genuinely blocks termination.
+            shouldTerminateAfterLockDrain = false
+        }
+
         SystemUIGuard.shared.cancelAll()
         unlockSessionID = UUID()
         unlockAttemptInFlight = false
@@ -557,30 +597,66 @@ final class AppModel: NSObject, ObservableObject {
         categoryFocusRequest = nil
         importProgress = nil
 
-        vaultEpoch = UUID()
-        let lockEpoch = vaultEpoch
         let cameraBusy = (screen == .camera) || cameraService.isBusy
         isStoppingCamera = false
         screen = .calculator
         calculatorHasActiveInput = false
         calculatorResetID = UUID()
 
-        guard cameraBusy else {
-            finishHardLockCleanup(preservingActiveShare: keepActiveShare, skipExporterCleanup: deferExporterCleanup)
+        // A camera drain is already stopping/importing the recording. Reuse it so a
+        // lock-screen transition (willResignActive then didEnterBackground) never starts a
+        // second background task or invalidates the first drain's epoch.
+        if var drain = cameraDrain {
+            drain.preservingActiveShare = keepActiveShare
+            drain.skipExporterCleanup = deferExporterCleanup
+            cameraDrain = drain
+            terminateProcessIfRequested()
             return
         }
 
-        // Give the app a little extra execution time while the recording finishes writing
-        // and is imported. If the device is locked, Data Protection may block the import;
-        // the raw files stay under `.work/camera` and are recovered on the next unlock.
-        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "VaultCameraDrain")
+        guard cameraBusy else {
+            vaultEpoch = UUID()
+            finishHardLockCleanup(
+                preservingActiveShare: keepActiveShare,
+                skipExporterCleanup: deferExporterCleanup
+            )
+            terminateProcessIfRequested()
+            return
+        }
+
+        // Give the app extra execution time while the recording finishes writing and is
+        // imported. If the device is locked, Data Protection may block the import; the raw
+        // files stay under `.work/camera` and are recovered on the next unlock.
+        vaultEpoch = UUID()
+        let lockEpoch = vaultEpoch
+        let drainID = UUID()
+        cameraDrain = CameraDrainSession(
+            id: drainID,
+            epoch: lockEpoch,
+            preservingActiveShare: keepActiveShare,
+            skipExporterCleanup: deferExporterCleanup,
+            cleanupDone: false
+        )
+
+        let task = UIApplication.shared.beginBackgroundTask(withName: "VaultCameraDrain") { [weak self] in
+            guard let self = self else { return }
+            if Thread.isMainThread {
+                self.handleCameraDrainExpiration(drainID: drainID)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleCameraDrainExpiration(drainID: drainID)
+                }
+            }
+        }
+        cameraDrain?.backgroundTask = task
+        if cameraDrain?.cleanupDone == true {
+            // Expiration fired synchronously while `beginBackgroundTask` was returning.
+            endCameraDrainBackgroundTask()
+        }
+
         cameraService.stopAndTeardown(reason: .hardLock) { [weak self] in
             DispatchQueue.main.async {
-                if backgroundTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(backgroundTask)
-                }
-                guard let self = self, self.vaultEpoch == lockEpoch else { return }
-                self.finishHardLockCleanup(preservingActiveShare: keepActiveShare, skipExporterCleanup: deferExporterCleanup)
+                self?.completeCameraDrain(drainID: drainID, lockEpoch: lockEpoch)
             }
         }
     }
@@ -603,6 +679,84 @@ final class AppModel: NSObject, ObservableObject {
         cameraService.updatePaths(VaultPaths(profile: .primary))
     }
 
+    /// Called from the background-task expiration handler. Releases the master key and
+    /// cleans temporary data even if the recording still has not finished sealing. Raw
+    /// files remain in `.work/camera` for recovery on the next unlock. The session stays
+    /// alive until `stopAndTeardown` finishes so a duplicate drain is never started, but
+    /// cleanup is not repeated when the stop callback arrives.
+    private func handleCameraDrainExpiration(drainID: UUID) {
+        guard var drain = cameraDrain, drain.id == drainID, !drain.cleanupDone else { return }
+        drain.cleanupDone = true
+        cameraDrain = drain
+        if vaultEpoch == drain.epoch {
+            finishHardLockCleanup(
+                preservingActiveShare: drain.preservingActiveShare,
+                skipExporterCleanup: drain.skipExporterCleanup
+            )
+        }
+        endCameraDrainBackgroundTask()
+        terminateProcessIfRequested()
+    }
+
+    private func completeCameraDrain(drainID: UUID, lockEpoch: UUID) {
+        guard let drain = cameraDrain, drain.id == drainID else {
+            terminateProcessIfRequested()
+            return
+        }
+        if !drain.cleanupDone, vaultEpoch == lockEpoch {
+            finishHardLockCleanup(
+                preservingActiveShare: drain.preservingActiveShare,
+                skipExporterCleanup: drain.skipExporterCleanup
+            )
+        }
+        endCameraDrainBackgroundTask()
+        if cameraDrain?.id == drainID {
+            cameraDrain = nil
+        }
+        terminateProcessIfRequested()
+    }
+
+    private func endCameraDrainBackgroundTask() {
+        guard var drain = cameraDrain, drain.backgroundTask != .invalid else { return }
+        let task = drain.backgroundTask
+        drain.backgroundTask = .invalid
+        cameraDrain = drain
+        UIApplication.shared.endBackgroundTask(task)
+    }
+
+    /// Terminates the process only after the camera drain, vault lock, deferred-share
+    /// cleanup and background-state checks all pass. Off by default; self-signed and
+    /// enterprise builds may enable it, while App Store builds should keep it disabled.
+    /// Expiry cleanup releases keys immediately, but exit still waits for the camera writer
+    /// to stop so a raw `.work/camera` file can be recovered on the next unlock.
+    private func terminateProcessIfRequested() {
+        guard shouldTerminateAfterLockDrain else { return }
+        let drainIncomplete = cameraDrain.map { !$0.cleanupDone } ?? false
+        guard UIApplication.shared.applicationState == .background,
+              screen == .calculator,
+              !drainIncomplete,
+              !cameraService.isBusy,
+              deferredShares.isEmpty else { return }
+        guard !isTerminationScheduled else { return }
+        isTerminationScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self = self else { return }
+            self.isTerminationScheduled = false
+            let drainIncomplete = self.cameraDrain.map { !$0.cleanupDone } ?? false
+            guard self.shouldTerminateAfterLockDrain,
+                  self.settings.terminateOnLock,
+                  UIApplication.shared.applicationState == .background,
+                  self.screen == .calculator,
+                  !drainIncomplete,
+                  !self.cameraService.isBusy,
+                  self.deferredShares.isEmpty else { return }
+            self.shouldTerminateAfterLockDrain = false
+            // Self-signed / enterprise builds only. App Store builds should keep the
+            // "terminateOnLock" setting off.
+            exit(0)
+        }
+    }
+
     private func scheduleDeferredShareCleanup(_ share: ExportShareRequest) {
         let cleanup = DeferredShareCleanup { [weak self] immediate, completion in
             guard let self = self else {
@@ -613,8 +767,14 @@ final class AppModel: NSObject, ObservableObject {
             if immediate {
                 self.exporter.cleanupSynchronously(share: share)
                 completion()
+                DispatchQueue.main.async { [weak self] in
+                    self?.terminateProcessIfRequested()
+                }
             } else {
-                self.exporter.cleanup(share: share, completion: completion)
+                self.exporter.cleanup(share: share) {
+                    completion()
+                    self.terminateProcessIfRequested()
+                }
             }
         }
         cleanup.start()

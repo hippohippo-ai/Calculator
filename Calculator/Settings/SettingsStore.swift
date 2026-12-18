@@ -17,6 +17,7 @@ final class SettingsStore: ObservableObject {
         static let indicatorEnabled = "settings.camera.indicatorEnabled.v1"
         static let selectedLenses = "settings.camera.selectedLenses.v1"
         static let faceIDEnabled = "settings.security.faceIDEnabled.v1"
+        static let terminateOnLock = "settings.security.terminateOnLock.v1"
         static let stripMetadataOnExport = "settings.privacy.stripMetadataOnExport.v1"
     }
 
@@ -92,6 +93,13 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(faceIDEnabled, forKey: Keys.faceIDEnabled) }
     }
 
+    /// When true, locking or backgrounding ends by terminating the app process after the
+    /// camera drain and vault lock finish. Off by default: self-signed/enterprise builds
+    /// may opt in, while App Store builds should keep it off.
+    @Published var terminateOnLock: Bool {
+        didSet { defaults.set(terminateOnLock, forKey: Keys.terminateOnLock) }
+    }
+
     /// When true (default), exported raster photos have GPS/EXIF/IPTC metadata stripped.
     @Published var stripMetadataOnExport: Bool {
         didSet { defaults.set(stripMetadataOnExport, forKey: Keys.stripMetadataOnExport) }
@@ -127,6 +135,7 @@ final class SettingsStore: ObservableObject {
         let proRAW = livePhoto ? false : storedProRAW
 
         let faceID = defaults.bool(forKey: Keys.faceIDEnabled)
+        let terminateOnLock = defaults.bool(forKey: Keys.terminateOnLock)
         let stripMetadata = defaults.object(forKey: Keys.stripMetadataOnExport) == nil
             ? true
             : defaults.bool(forKey: Keys.stripMetadataOnExport)
@@ -145,6 +154,7 @@ final class SettingsStore: ObservableObject {
         self.indicatorEnabled = indicator
         self.selectedLenses = lenses
         self.faceIDEnabled = faceID
+        self.terminateOnLock = terminateOnLock
         self.stripMetadataOnExport = stripMetadata
     }
 
