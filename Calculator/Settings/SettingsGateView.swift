@@ -78,7 +78,7 @@ struct SettingsGateView: View {
                                 .padding(.vertical, 12)
                                 .background(AppTheme.elevated)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .onChange(of: password) { newValue in
+                                .onChange(of: password) { _, newValue in
                                     let normalized = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: maxLength)
                                     if normalized != newValue {
                                         password = normalized

@@ -790,6 +790,21 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Camera
 
+    /// iOS 26+ delivers hardware camera-button presses through AVKit's
+    /// `onCameraCaptureEvent` (with the default shutter sound disabled), so the hidden
+    /// volume-slider workaround is only used on older systems.
+    static var usesSystemCaptureEvents: Bool {
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+
+    /// Single entry point for hardware photo-button presses, shared by the legacy
+    /// `VolumeButtonMonitor` path and the iOS 26+ `onCameraCaptureEvent` path.
+    func handleHardwareCapture() {
+        guard screen == .camera, !isStoppingCamera else { return }
+        cameraService.capturePhoto()
+    }
+
     func enterCamera() {
         guard screen == .vault, !isStoppingCamera else { return }
         guard !cameraService.isBusy else {
@@ -804,9 +819,10 @@ final class AppModel: NSObject, ObservableObject {
         screen = .camera
         isStoppingCamera = false
         UIApplication.shared.isIdleTimerDisabled = true
-        volumeMonitor.activate { [weak self] in
-            guard let self = self, self.screen == .camera, !self.isStoppingCamera else { return }
-            self.cameraService.capturePhoto()
+        if !Self.usesSystemCaptureEvents {
+            volumeMonitor.activate { [weak self] in
+                self?.handleHardwareCapture()
+            }
         }
 
         cameraService.start(

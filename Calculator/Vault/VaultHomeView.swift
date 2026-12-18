@@ -94,14 +94,14 @@ struct VaultHomeView: View {
         ) { result in
             handleFileImportResult(result)
         }
-        .onChange(of: appModel.categoryFocusRequest) { request in
+        .onChange(of: appModel.categoryFocusRequest) { _, request in
             guard let request = request else { return }
             currentCategory = request.category
             openedFolderID = nil
             searchText = ""
             endSelection()
         }
-        .onChange(of: repository.folders) { folders in
+        .onChange(of: repository.folders) { _, folders in
             if let id = openedFolderID, !folders.contains(where: { $0.id == id }) {
                 openedFolderID = nil
             }
@@ -110,7 +110,7 @@ struct VaultHomeView: View {
                 selectedFolderIDs.formIntersection(valid)
             }
         }
-        .onChange(of: repository.items) { items in
+        .onChange(of: repository.items) { _, items in
             let valid = Set(items.map { $0.id })
             if !selectedItemIDs.isSubset(of: valid) {
                 selectedItemIDs.formIntersection(valid)

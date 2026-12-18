@@ -23,7 +23,7 @@ struct CameraIndicatorView: View {
                 .opacity(visual.opacity)
         }
         .frame(width: 2, height: 2)
-        .onChange(of: capturePulse) { _ in
+        .onChange(of: capturePulse) { _, _ in
             flashStart = Date()
         }
         .allowsHitTesting(false)

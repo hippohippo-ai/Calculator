@@ -52,7 +52,7 @@ struct FolderEditorView: View {
                         .submitLabel(.done)
                         .onSubmit { submit() }
                         .disabled(isSaving)
-                        .onChange(of: name) { newValue in
+                        .onChange(of: name) { _, newValue in
                             if newValue.count > 60 {
                                 name = String(newValue.prefix(60))
                             }

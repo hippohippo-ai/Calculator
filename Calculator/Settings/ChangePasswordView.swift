@@ -233,7 +233,7 @@ struct ChangePasswordView: View {
                 .onSubmit {
                     advanceFocus(from: field)
                 }
-                .onChange(of: text.wrappedValue) { newValue in
+                .onChange(of: text.wrappedValue) { _, newValue in
                     if kind == .gallery {
                         let limit = field == .old ? PasswordPolicy.legacyGalleryMaxLength : PasswordPolicy.galleryLength
                         let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: limit)

@@ -43,7 +43,11 @@ final class PrivacyShield {
     }
 
     private static func candidateScene() -> UIWindowScene? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        // Only app windows are candidates. Ignore system-owned scenes (for example the
+        // keyboard input scene) so the shield is never attached to the wrong scene.
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
         if let active = scenes.first(where: { $0.activationState == .foregroundActive }) {
             return active
         }

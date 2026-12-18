@@ -154,12 +154,12 @@ enum ThumbnailGenerator {
         let semaphore = DispatchSemaphore(value: 0)
         let task = Task.detached(priority: .userInitiated) {
             defer { semaphore.signal() }
-            if let image = try? generator.copyCGImage(at: preferredTime, actualTime: nil) {
-                box.set(image)
+            if let result = try? await generator.image(at: preferredTime) {
+                box.set(result.image)
                 return
             }
-            if let image = try? generator.copyCGImage(at: .zero, actualTime: nil) {
-                box.set(image)
+            if let result = try? await generator.image(at: .zero) {
+                box.set(result.image)
             }
         }
         if semaphore.wait(timeout: .now() + 5.0) == .timedOut {

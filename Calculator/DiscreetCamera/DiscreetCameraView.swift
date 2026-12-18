@@ -1,4 +1,5 @@
 import SwiftUI
+import AVKit
 
 /// Pure black blind-operation camera screen.
 ///
@@ -34,13 +35,16 @@ struct DiscreetCameraView: View {
             )
             .ignoresSafeArea()
 
-            // Off-screen MPVolumeView host used by VolumeButtonMonitor to raise/reset the
-            // system volume silently. It must stay in the view hierarchy while in camera mode.
-            HiddenVolumeView(monitor: appModel.volumeMonitor)
-                .frame(width: 1, height: 1)
-                .opacity(0.01)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            if !AppModel.usesSystemCaptureEvents {
+                // Off-screen MPVolumeView host used by VolumeButtonMonitor to raise/reset
+                // the system volume silently. Only needed before iOS 26, where hardware
+                // camera buttons are delivered through `onCameraCaptureEvent`.
+                HiddenVolumeView(monitor: appModel.volumeMonitor)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
 
             CameraIndicatorOverlay(
                 cameraService: appModel.cameraService,
@@ -51,8 +55,42 @@ struct DiscreetCameraView: View {
         .background(Color.black)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .modifier(
+            CameraHardwareCaptureModifier(
+                isEnabled: !appModel.isStoppingCamera,
+                onPrimaryCapture: {
+                    appModel.handleHardwareCapture()
+                }
+            )
+        )
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+}
+
+/// Routes hardware camera buttons (Volume Down, Action button and Camera Control) to the
+/// same silent photo pipeline on iOS 26+. Older systems keep `VolumeButtonMonitor` and its
+/// hidden volume slider instead.
+private struct CameraHardwareCaptureModifier: ViewModifier {
+    let isEnabled: Bool
+    let onPrimaryCapture: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.onCameraCaptureEvent(
+                isEnabled: isEnabled,
+                defaultSoundDisabled: true,
+                primaryAction: { event in
+                    if event.phase == .ended {
+                        onPrimaryCapture()
+                    }
+                },
+                secondaryAction: { _ in }
+            )
+        } else {
+            content
         }
     }
 }

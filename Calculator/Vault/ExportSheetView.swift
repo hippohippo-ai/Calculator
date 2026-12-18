@@ -118,11 +118,11 @@ struct ExportSheetView: View {
                         SecureField("自定义导出密码（4–128 位）", text: $customPassword)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .onChange(of: customPassword) { _ in errorMessage = nil }
+                            .onChange(of: customPassword) { _, _ in errorMessage = nil }
                         SecureField("再次输入自定义导出密码", text: $confirmPassword)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .onChange(of: confirmPassword) { _ in errorMessage = nil }
+                            .onChange(of: confirmPassword) { _, _ in errorMessage = nil }
                     } else if let stored = defaultPassword {
                         HStack(spacing: 10) {
                             Image(systemName: "key.fill")
