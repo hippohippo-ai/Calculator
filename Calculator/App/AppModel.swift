@@ -66,6 +66,9 @@ final class AppModel: NSObject, ObservableObject {
     private var calculatorHasActiveInput = false
     private var unlockAttemptInFlight = false
     private var cameraSessionProfile: VaultProfile = .primary
+    /// User brightness captured before the discreet camera dims the display. Non-nil only
+    /// while the camera brightness override is active.
+    private var brightnessBeforeCamera: CGFloat?
     /// Single-instance camera drain state. A lock-screen transition fires both
     /// willResignActive and didEnterBackground; the second call must reuse the first drain.
     private struct CameraDrainSession {
@@ -313,6 +316,7 @@ final class AppModel: NSObject, ObservableObject {
         calculatorHasActiveInput = false
         screen = .vault
         UIApplication.shared.isIdleTimerDisabled = false
+        restoreScreenBrightness()
         exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -493,6 +497,9 @@ final class AppModel: NSObject, ObservableObject {
             isCovered = true
             PrivacyShield.shared.show()
         }
+        // Never leave the device at minimum brightness while the app is inactive, for
+        // example behind a permission prompt, Control Center or the app switcher.
+        restoreScreenBrightness()
 
         // Our own just-in-time TCC prompts, photo-deletion confirmation and Face ID sheets
         // make the app resign active. Keep the session alive for those short system sheets;
@@ -554,6 +561,11 @@ final class AppModel: NSObject, ObservableObject {
         shouldTerminateAfterLockDrain = false
         PrivacyShield.shared.hide()
         isCovered = false
+        // A guarded system sheet (for example the camera permission prompt) can keep the
+        // camera screen alive while the app is inactive; dim again when it becomes active.
+        if screen == .camera, !isStoppingCamera {
+            dimScreenForCamera()
+        }
     }
 
     /// Immediately hides the vault/camera behind the calculator, stops and saves any
@@ -587,6 +599,7 @@ final class AppModel: NSObject, ObservableObject {
         activeFaceIDContext = nil
         UIApplication.shared.isIdleTimerDisabled = false
         volumeMonitor.deactivate()
+        restoreScreenBrightness()
 
         importTask?.cancel()
         importTask = nil
@@ -865,6 +878,7 @@ final class AppModel: NSObject, ObservableObject {
         screen = .camera
         isStoppingCamera = false
         UIApplication.shared.isIdleTimerDisabled = true
+        dimScreenForCamera()
         if !Self.usesSystemCaptureEvents {
             volumeMonitor.activate { [weak self] in
                 self?.handleHardwareCapture()
@@ -898,6 +912,31 @@ final class AppModel: NSObject, ObservableObject {
         hardLock()
     }
 
+    private var activeScreen: UIScreen? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive })?.screen
+            ?? scenes.first?.screen
+    }
+
+    /// Blinds the interface: drops the display to its lowest brightness while the discreet
+    /// camera is open and remembers the user's setting for `restoreScreenBrightness()`.
+    private func dimScreenForCamera() {
+        guard let screen = activeScreen else { return }
+        if brightnessBeforeCamera == nil {
+            brightnessBeforeCamera = screen.brightness
+        }
+        if screen.brightness > 0 {
+            screen.brightness = 0.0
+        }
+    }
+
+    /// Puts the display back to the brightness captured before the camera opened.
+    private func restoreScreenBrightness() {
+        guard let savedBrightness = brightnessBeforeCamera, let screen = activeScreen else { return }
+        brightnessBeforeCamera = nil
+        screen.brightness = savedBrightness
+    }
+
     private func handleCameraError(_ error: CameraError) {
         guard screen == .camera, !isStoppingCamera else { return }
         if case .cancelled = error { return }
@@ -911,6 +950,7 @@ final class AppModel: NSObject, ObservableObject {
                 guard let self = self else { return }
                 guard self.screen == .camera, self.vaultEpoch == epoch else { return }
                 UIApplication.shared.isIdleTimerDisabled = false
+                self.restoreScreenBrightness()
                 self.isStoppingCamera = false
                 self.screen = .vault
                 self.alert = AppAlert(title: "隐蔽相机", message: message)
