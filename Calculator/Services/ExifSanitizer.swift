@@ -23,10 +23,10 @@ enum ExifSanitizer {
 
         let sourceProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
         var cleanProps: [CFString: Any] = [
-            kCGImagePropertyGPSDictionary: kCFNull,
-            kCGImagePropertyExifDictionary: kCFNull,
-            kCGImagePropertyIPTCDictionary: kCFNull,
-            kCGImagePropertyMakerAppleDictionary: kCFNull
+            kCGImagePropertyGPSDictionary: NSNull(),
+            kCGImagePropertyExifDictionary: NSNull(),
+            kCGImagePropertyIPTCDictionary: NSNull(),
+            kCGImagePropertyMakerAppleDictionary: NSNull()
         ]
         if let orientation = sourceProps[kCGImagePropertyOrientation] {
             cleanProps[kCGImagePropertyOrientation] = orientation
