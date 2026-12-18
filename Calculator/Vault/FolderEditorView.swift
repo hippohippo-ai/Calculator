@@ -302,3 +302,97 @@ struct MoveItemSheet: View {
         }
     }
 }
+
+/// Sheet for renaming a single active file. Omitting the extension keeps the original one.
+struct ItemRenameView: View {
+    let item: VaultItem
+    let repository: VaultRepository
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String = ""
+    @State private var errorMessage: String?
+    @State private var isSaving = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("文件名称", text: $name)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit { submit() }
+                        .disabled(isSaving)
+                        .onChange(of: name) { _, newValue in
+                            if newValue.count > 120 {
+                                name = String(newValue.prefix(120))
+                            }
+                            errorMessage = nil
+                        }
+                } header: {
+                    Text("重命名「\(item.displayName)」")
+                } footer: {
+                    Text("若省略扩展名，将自动保留原文件扩展名。名称最多 120 个字符。")
+                }
+
+                if let errorMessage = errorMessage {
+                    Section {
+                        Label {
+                            Text(errorMessage)
+                                .font(.footnote)
+                                .foregroundColor(AppTheme.danger)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(AppTheme.danger)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("重命名文件")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        dismiss()
+                    }
+                    .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "保存中…" : "保存") {
+                        submit()
+                    }
+                    .disabled(isSaving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                let stem = (item.originalName as NSString).deletingPathExtension
+                name = stem.isEmpty ? item.originalName : stem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    isFocused = true
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func submit() {
+        guard !isSaving else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "文件名不能为空。"
+            return
+        }
+        isSaving = true
+        errorMessage = nil
+        repository.renameItem(id: item.id, newName: trimmed) { result in
+            isSaving = false
+            switch result {
+            case .success:
+                dismiss()
+            case .failure(let error):
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}

@@ -17,6 +17,7 @@ final class SettingsStore: ObservableObject {
         static let indicatorEnabled = "settings.camera.indicatorEnabled.v1"
         static let selectedLenses = "settings.camera.selectedLenses.v1"
         static let faceIDEnabled = "settings.security.faceIDEnabled.v1"
+        static let stripMetadataOnExport = "settings.privacy.stripMetadataOnExport.v1"
     }
 
     private let defaults: UserDefaults
@@ -91,6 +92,11 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(faceIDEnabled, forKey: Keys.faceIDEnabled) }
     }
 
+    /// When true (default), exported raster photos have GPS/EXIF/IPTC metadata stripped.
+    @Published var stripMetadataOnExport: Bool {
+        didSet { defaults.set(stripMetadataOnExport, forKey: Keys.stripMetadataOnExport) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -121,6 +127,9 @@ final class SettingsStore: ObservableObject {
         let proRAW = livePhoto ? false : storedProRAW
 
         let faceID = defaults.bool(forKey: Keys.faceIDEnabled)
+        let stripMetadata = defaults.object(forKey: Keys.stripMetadataOnExport) == nil
+            ? true
+            : defaults.bool(forKey: Keys.stripMetadataOnExport)
         let storedLensNames = defaults.stringArray(forKey: Keys.selectedLenses) ?? []
         let storedLenses = CameraLens.allCases.filter { storedLensNames.contains($0.rawValue) }
         let lenses = storedLensNames.isEmpty ? [CameraLens.backWide] : Array(storedLenses.prefix(2))
@@ -136,6 +145,7 @@ final class SettingsStore: ObservableObject {
         self.indicatorEnabled = indicator
         self.selectedLenses = lenses
         self.faceIDEnabled = faceID
+        self.stripMetadataOnExport = stripMetadata
     }
 
     var cameraConfiguration: CameraConfiguration {

@@ -71,6 +71,9 @@ final class LensRecorder {
         let writer: AVAssetWriter
         do {
             writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+            // Write a fragment index every 10 seconds so a long recording interrupted by a
+            // power loss or force-quit leaves a recoverable, playable MP4.
+            writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
         } catch {
             try? fm.removeItem(at: outputURL)
             throw CameraError.writeFailed(error.localizedDescription)

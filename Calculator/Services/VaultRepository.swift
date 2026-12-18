@@ -58,7 +58,7 @@ final class VaultRepository: ObservableObject {
     @Published private(set) var folders: [VaultFolder] = []
     @Published private(set) var isUnlocked = false
 
-    let paths: VaultPaths
+    private(set) var paths: VaultPaths
 
     private let workerQueue = DispatchQueue(label: "com.discreetvault.vault.repository", qos: .userInitiated)
     private let workerKey = DispatchSpecificKey<UInt8>()
@@ -77,9 +77,23 @@ final class VaultRepository: ObservableObject {
 
     /// Main-thread friendly. Loads and validates the encrypted index, repairs missing
     /// default folders, and publishes `folders`/`items` synchronously when called on main.
-    func unlock(with masterKey: SymmetricKey) throws {
+    /// Passing a different profile switches the repository to that vault's directory tree.
+    func unlock(with masterKey: SymmetricKey, profile: VaultProfile = .primary) throws {
         let snapshot: VaultIndex = try syncOnWorker {
-            try self.unlockLocked(with: masterKey)
+            let previousPaths = self.paths
+            if self.paths.profile != profile {
+                self.paths = VaultPaths(profile: profile)
+                self.thumbnailCache.removeAllObjects()
+            }
+            do {
+                return try self.unlockLocked(with: masterKey)
+            } catch {
+                self.masterKey = nil
+                self.index = nil
+                self.thumbnailCache.removeAllObjects()
+                self.paths = previousPaths
+                throw error
+            }
         }
         let apply: () -> Void = { [weak self] in
             guard let self = self else { return }
@@ -104,6 +118,7 @@ final class VaultRepository: ObservableObject {
             self.masterKey = nil
             self.index = nil
             self.thumbnailCache.removeAllObjects()
+            self.paths = VaultPaths(profile: .primary)
         }
         if DispatchQueue.getSpecific(key: workerKey) != nil {
             reset()
@@ -122,6 +137,12 @@ final class VaultRepository: ObservableObject {
         } else {
             DispatchQueue.main.async { clearPublished() }
         }
+    }
+
+    /// Thread-safe snapshot of the active vault paths. Used by callers outside the
+    /// repository worker queue so they never read `paths` while a profile switch is running.
+    func currentPaths() -> VaultPaths {
+        syncOnWorker { self.paths }
     }
 
     func defaultFolder(for category: VaultCategory) -> VaultFolder? {
@@ -243,12 +264,16 @@ final class VaultRepository: ObservableObject {
         lensTag: String? = nil,
         recordedAt: Date = Date(),
         liveVideoURL: URL? = nil,
+        expectedProfile: VaultProfile? = nil,
         completion: @escaping (Result<VaultItem, Error>) -> Void
     ) {
         workerQueue.async { [weak self] in
             let result: Result<VaultItem, Error>
             do {
                 guard let self = self else {
+                    throw VaultRepositoryError.locked
+                }
+                if let expectedProfile = expectedProfile, self.paths.profile != expectedProfile {
                     throw VaultRepositoryError.locked
                 }
                 let name = originalName ?? sourceURL.lastPathComponent
@@ -301,6 +326,25 @@ final class VaultRepository: ObservableObject {
             do {
                 guard let self = self else { throw VaultRepositoryError.locked }
                 result = .success(try self.renameFolderLocked(id: id, newName: newName))
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Renames a single active item. If the new name omits an extension, the original
+    /// extension is kept so system previews and export classification stay intact.
+    func renameItem(
+        id: UUID,
+        newName: String,
+        completion: @escaping (Result<VaultItem, Error>) -> Void
+    ) {
+        workerQueue.async { [weak self] in
+            let result: Result<VaultItem, Error>
+            do {
+                guard let self = self else { throw VaultRepositoryError.locked }
+                result = .success(try self.renameItemLocked(id: id, newName: newName))
             } catch {
                 result = .failure(error)
             }
@@ -1076,6 +1120,55 @@ final class VaultRepository: ObservableObject {
         }
         publishLocked()
         return folder
+    }
+
+    private func renameItemLocked(id: UUID, newName: String) throws -> VaultItem {
+        guard masterKey != nil, var workingIndex = index else {
+            throw VaultRepositoryError.locked
+        }
+        guard let position = workingIndex.items.firstIndex(where: { $0.id == id && !$0.isTrashed }) else {
+            throw VaultRepositoryError.itemNotFound
+        }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw VaultRepositoryError.invalidName("文件名不能为空。")
+        }
+        guard trimmed.count <= 120 else {
+            throw VaultRepositoryError.invalidName("文件名不能超过 120 个字符。")
+        }
+        guard trimmed != ".", trimmed != ".." else {
+            throw VaultRepositoryError.invalidName("文件名无效。")
+        }
+        for scalar in trimmed.unicodeScalars {
+            if scalar == "/" || scalar == "\\" || scalar == ":" || CharacterSet.controlCharacters.contains(scalar) {
+                throw VaultRepositoryError.invalidName("文件名不能包含 /、\\、: 或控制字符。")
+            }
+        }
+
+        let existing = workingIndex.items[position]
+        let originalExt = (existing.originalName as NSString).pathExtension
+        let candidateExt = (trimmed as NSString).pathExtension
+        let finalRawName: String
+        if candidateExt.isEmpty && !originalExt.isEmpty {
+            finalRawName = "\(trimmed).\(originalExt)"
+        } else {
+            finalRawName = trimmed
+        }
+        let safeName = FileNames.sanitizedFileName(finalRawName, fallback: existing.originalName)
+
+        var updated = existing
+        updated.originalName = safeName
+        workingIndex.items[position] = updated
+        index = workingIndex
+        do {
+            try saveIndexLocked()
+        } catch {
+            workingIndex.items[position] = existing
+            index = workingIndex
+            throw error
+        }
+        publishLocked()
+        return updated
     }
 
     private func renameFolderLocked(id: UUID, newName: String) throws -> VaultFolder {

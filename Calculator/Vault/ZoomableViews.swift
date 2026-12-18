@@ -43,8 +43,8 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         backgroundColor = .black
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
-        alwaysBounceVertical = true
-        alwaysBounceHorizontal = true
+        alwaysBounceVertical = false
+        alwaysBounceHorizontal = false
         bouncesZoom = true
         decelerationRate = .fast
         contentInsetAdjustmentBehavior = .never
@@ -65,6 +65,7 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         longPress.allowableMovement = 40
         longPress.delegate = longPressDelegate
         addGestureRecognizer(longPress)
+        updateScrollInterception()
     }
 
     required init?(coder: NSCoder) {
@@ -75,9 +76,20 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         if imageView.image !== image {
             imageView.image = image
             setZoomScale(minimumZoomScale, animated: false)
+            updateScrollInterception()
             lastBoundsSize = .zero
             setNeedsLayout()
         }
+    }
+
+    /// While the image is at 1x, disable this scroll view's pan gesture so horizontal
+    /// swipes reach the enclosing paging `TabView`. Pinch zoom stays enabled; once zoomed
+    /// in, panning is re-enabled so the user can inspect the enlarged image.
+    private func updateScrollInterception() {
+        let zoomed = zoomScale > minimumZoomScale + 0.01
+        panGestureRecognizer.isEnabled = zoomed
+        alwaysBounceVertical = zoomed
+        alwaysBounceHorizontal = zoomed
     }
 
     override func layoutSubviews() {
@@ -96,6 +108,7 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
             }
             centerImage()
         }
+        updateScrollInterception()
     }
 
     private func configureImageFrame() {
@@ -136,6 +149,7 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImage()
+        updateScrollInterception()
     }
 
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {

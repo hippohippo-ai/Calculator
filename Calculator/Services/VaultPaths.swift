@@ -1,8 +1,29 @@
 import Foundation
 
+/// Selects the primary vault or the independent decoy/guest vault.
+enum VaultProfile: String, Equatable {
+    case primary
+    case decoy
+
+    var rootDirectoryName: String {
+        switch self {
+        case .primary: return ".VaultData"
+        case .decoy: return ".VaultDataDecoy"
+        }
+    }
+
+    var envelopeAccount: String {
+        switch self {
+        case .primary: return "vault.gallery.envelope.v1"
+        case .decoy: return "vault.decoy.envelope.v1"
+        }
+    }
+}
+
 /// All persistent and transient vault data lives under
-/// `Library/Application Support/.VaultData/` — never in `Documents/`.
+/// `Library/Application Support/.VaultData/` (or `.VaultDataDecoy/`) — never in `Documents/`.
 struct VaultPaths {
+    let profile: VaultProfile
     let root: URL
     let filesDirectory: URL
     let thumbnailsDirectory: URL
@@ -12,10 +33,11 @@ struct VaultPaths {
     let viewerTempDirectory: URL
     let indexFile: URL
 
-    init(fileManager: FileManager = .default) {
+    init(profile: VaultProfile = .primary, fileManager: FileManager = .default) {
+        self.profile = profile
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
-        let rootURL = base.appendingPathComponent(".VaultData", isDirectory: true)
+        let rootURL = base.appendingPathComponent(profile.rootDirectoryName, isDirectory: true)
         self.root = rootURL
         self.filesDirectory = rootURL.appendingPathComponent("files", isDirectory: true)
         self.thumbnailsDirectory = rootURL.appendingPathComponent("thumbnails", isDirectory: true)

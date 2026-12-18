@@ -67,6 +67,7 @@ private final class ArchiveProgressRelay {
 /// `cleanup(share:)` (or `cancelAndCleanup()` on lock) erases the whole session directory.
 final class ArchiveExporter {
     private let baseTemp: URL
+    private let baseTemps: [URL]
     private let workerQueue = DispatchQueue(label: "com.discreetvault.export", qos: .userInitiated)
     private let stateLock = NSLock()
 
@@ -77,8 +78,14 @@ final class ArchiveExporter {
     private var activeSessionDirectory: URL?
     private var abortCurrent: (() -> Void)?
 
-    init(exportTempDirectory: URL) {
+    init(exportTempDirectory: URL, secondaryExportTempDirectory: URL? = nil) {
         self.baseTemp = exportTempDirectory
+        var temps = [exportTempDirectory]
+        if let secondary = secondaryExportTempDirectory,
+           secondary.standardizedFileURL != exportTempDirectory.standardizedFileURL {
+            temps.append(secondary)
+        }
+        self.baseTemps = temps
     }
 
     /// Thread-safe to call from any queue. `progress` and `completion` are delivered on main.
@@ -86,6 +93,8 @@ final class ArchiveExporter {
         plan: ExportPlan,
         format: ArchiveFormat,
         password: String,
+        exportTempDirectory: URL? = nil,
+        stripPhotoMetadata: Bool = false,
         decryptItem: @escaping ExportItemDecryptor,
         progress: @escaping (Double, String) -> Void,
         completion: @escaping (Result<ExportShareRequest, Error>) -> Void
@@ -102,8 +111,15 @@ final class ArchiveExporter {
             }
             return
         }
+        let base = exportTempDirectory ?? baseTemp
+        guard baseTemps.contains(where: { $0.standardizedFileURL == base.standardizedFileURL }) else {
+            DispatchQueue.main.async {
+                completion(.failure(ArchiveExportError.filesystem("导出临时目录无效。")))
+            }
+            return
+        }
         do {
-            try SecureFileStore.createDirectory(at: baseTemp)
+            try SecureFileStore.createDirectory(at: base)
         } catch {
             DispatchQueue.main.async {
                 completion(.failure(ArchiveExportError.filesystem("无法准备导出临时目录：\(error.localizedDescription)")))
@@ -112,7 +128,7 @@ final class ArchiveExporter {
         }
 
         let sessionID = UUID()
-        let sessionDir = baseTemp.appendingPathComponent(sessionID.uuidString, isDirectory: true)
+        let sessionDir = base.appendingPathComponent(sessionID.uuidString, isDirectory: true)
         stateLock.lock()
         if isExporting {
             stateLock.unlock()
@@ -164,6 +180,14 @@ final class ArchiveExporter {
                         }
                         let failedName = (entry.archivePath as NSString).lastPathComponent
                         throw ArchiveExportError.filesystem("解密“\(failedName)”失败：\(error.localizedDescription)")
+                    }
+                    if stripPhotoMetadata,
+                       entry.item.mediaKind == .photo,
+                       entry.encryptedFileNameOverride == nil {
+                        guard ExifSanitizer.sanitizeInPlaceIfSupported(at: fileURL) else {
+                            let failedName = (entry.archivePath as NSString).lastPathComponent
+                            throw ArchiveExportError.filesystem("清除“\(failedName)”的照片元数据失败，已取消导出。")
+                        }
                     }
                     let fraction = totalFiles > 0
                         ? 0.03 + 0.32 * Double(index + 1) / Double(totalFiles)
@@ -217,7 +241,9 @@ final class ArchiveExporter {
                 let purgeAll = self.clearActive(sessionID: sessionID)
                 if purgeAll {
                     try? fm.removeItem(at: sessionDir)
-                    SecureFileStore.removeContents(of: self.baseTemp)
+                    for tempBase in self.baseTemps {
+                        SecureFileStore.removeContents(of: tempBase)
+                    }
                     result = .failure(ArchiveExportError.cancelled)
                 } else {
                     self.report(progress, fraction: 1.0, message: "加密打包完成")
@@ -233,7 +259,9 @@ final class ArchiveExporter {
                 let purgeAll = self.clearActive(sessionID: sessionID)
                 try? fm.removeItem(at: sessionDir)
                 if purgeAll {
-                    SecureFileStore.removeContents(of: self.baseTemp)
+                    for tempBase in self.baseTemps {
+                        SecureFileStore.removeContents(of: tempBase)
+                    }
                 }
                 if wasCancelled {
                     result = .failure(ArchiveExportError.cancelled)
@@ -275,23 +303,27 @@ final class ArchiveExporter {
 
         abort?()
         if !exporting {
-            let base = baseTemp
+            let bases = baseTemps
             let excludedPaths = Set(excludedDirectories.map { $0.standardizedFileURL.path })
             workerQueue.async {
-                if let sessionDir = sessionDir, VaultPaths.isInside(sessionDir, directory: base) {
-                    try? FileManager.default.removeItem(at: sessionDir)
-                }
-                if excludedPaths.isEmpty {
-                    SecureFileStore.removeContents(of: base)
-                } else {
-                    let fm = FileManager.default
-                    guard let children = try? fm.contentsOfDirectory(
-                        at: base,
-                        includingPropertiesForKeys: nil,
-                        options: []
-                    ) else { return }
-                    for child in children where !excludedPaths.contains(child.standardizedFileURL.path) {
-                        try? fm.removeItem(at: child)
+                let fm = FileManager.default
+                for base in bases {
+                    if let sessionDir = sessionDir,
+                       VaultPaths.isInside(sessionDir, directory: base),
+                       !excludedPaths.contains(sessionDir.standardizedFileURL.path) {
+                        try? fm.removeItem(at: sessionDir)
+                    }
+                    if excludedPaths.isEmpty {
+                        SecureFileStore.removeContents(of: base)
+                    } else {
+                        guard let children = try? fm.contentsOfDirectory(
+                            at: base,
+                            includingPropertiesForKeys: nil,
+                            options: []
+                        ) else { continue }
+                        for child in children where !excludedPaths.contains(child.standardizedFileURL.path) {
+                            try? fm.removeItem(at: child)
+                        }
                     }
                 }
             }
@@ -302,7 +334,7 @@ final class ArchiveExporter {
     /// `completion` runs on the main queue after the session directory is actually gone.
     func cleanup(share: ExportShareRequest, completion: (() -> Void)? = nil) {
         let sessionDir = share.sessionDirectory
-        guard VaultPaths.isInside(sessionDir, directory: baseTemp) else {
+        guard baseTemps.contains(where: { VaultPaths.isInside(sessionDir, directory: $0) }) else {
             if let completion = completion {
                 DispatchQueue.main.async(execute: completion)
             }
@@ -321,7 +353,7 @@ final class ArchiveExporter {
     /// so deleting it directly avoids blocking on the export queue if a new export started.
     func cleanupSynchronously(share: ExportShareRequest) {
         let sessionDir = share.sessionDirectory
-        guard VaultPaths.isInside(sessionDir, directory: baseTemp) else { return }
+        guard baseTemps.contains(where: { VaultPaths.isInside(sessionDir, directory: $0) }) else { return }
         try? FileManager.default.removeItem(at: sessionDir)
     }
 
@@ -332,17 +364,19 @@ final class ArchiveExporter {
         let exporting = isExporting
         stateLock.unlock()
         guard !exporting else { return }
-        let base = baseTemp
+        let bases = baseTemps
         let excludedPaths = Set(excludedDirectories.map { $0.standardizedFileURL.path })
         workerQueue.async {
             let fm = FileManager.default
-            guard let children = try? fm.contentsOfDirectory(
-                at: base,
-                includingPropertiesForKeys: nil,
-                options: []
-            ) else { return }
-            for child in children where !excludedPaths.contains(child.standardizedFileURL.path) {
-                try? fm.removeItem(at: child)
+            for base in bases {
+                guard let children = try? fm.contentsOfDirectory(
+                    at: base,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                ) else { continue }
+                for child in children where !excludedPaths.contains(child.standardizedFileURL.path) {
+                    try? fm.removeItem(at: child)
+                }
             }
         }
     }

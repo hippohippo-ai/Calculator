@@ -12,13 +12,14 @@ struct ExportStartRequest {
     let plan: ExportPlan
     let format: ArchiveFormat
     let password: String
+    let stripMetadata: Bool
 }
 
 /// Export configuration panel: format (AES-256 ZIP or LZMA2 + encrypted-header 7z) and
 /// password (stored export password by default, or a temporary custom password).
 struct ExportSheetView: View {
     let pending: PendingExport
-    let onConfirm: (ArchiveFormat, String) -> Void
+    let onConfirm: (ArchiveFormat, String, Bool) -> Void
 
     @EnvironmentObject private var appModel: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -26,6 +27,7 @@ struct ExportSheetView: View {
     @State private var useCustomPassword = false
     @State private var customPassword = ""
     @State private var confirmPassword = ""
+    @State private var stripMetadata = true
     @State private var defaultPassword: String?
     @State private var errorMessage: String?
 
@@ -85,6 +87,23 @@ struct ExportSheetView: View {
                     Text("压缩与加密格式")
                 } footer: {
                     Text(format.subtitle)
+                }
+
+                Section {
+                    Toggle(isOn: $stripMetadata) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("清除照片 GPS 与拍摄信息（EXIF）")
+                                .font(.system(size: 14, weight: .medium))
+                            Text("仅处理 JPG / HEIC / PNG / TIFF；DNG 原片保持原样。")
+                                .font(.system(size: 11))
+                                .foregroundColor(AppTheme.secondaryLabel)
+                        }
+                    }
+                    .tint(AppTheme.accent)
+                } header: {
+                    Text("隐私元数据")
+                } footer: {
+                    Text("开启后会重新编码导出的照片并移除 GPS、设备型号、拍摄时间等 EXIF / IPTC 信息，同时保留画面方向。")
                 }
 
                 Section {
@@ -167,6 +186,7 @@ struct ExportSheetView: View {
             }
             .onAppear {
                 defaultPassword = appModel.currentExportPassword()
+                stripMetadata = appModel.settings.stripMetadataOnExport
                 if defaultPassword == nil {
                     useCustomPassword = true
                 }
@@ -247,7 +267,7 @@ struct ExportSheetView: View {
             password = stored
         }
 
-        onConfirm(format, password)
+        onConfirm(format, password, stripMetadata)
         dismiss()
     }
 }

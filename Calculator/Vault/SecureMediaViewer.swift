@@ -4,40 +4,63 @@ import AVKit
 import Photos
 import PhotosUI
 
-/// Full-screen secure viewer for photos and videos.
+/// Full-screen secure paged viewer for photos and videos.
 ///
+/// - Only the currently selected page is mounted, so swiping away immediately tears down
+///   its decrypted temporary files and video player.
 /// - Photos are decrypted fully in memory and never touch disk. Real system Live Photos
 ///   instead decrypt the still and paired `.mov` into `.complete`-protected files under
 ///   `tmp/viewer` only long enough to build a `PHLivePhoto`; both files are removed as soon
-///   as the viewer closes or the Live Photo fails to build.
+///   as the page disappears or the Live Photo fails to build.
 /// - Videos are decrypted into a `.complete`-protected file under `tmp/viewer`, played with
-///   `AVPlayerViewController`, and the temporary file is removed as soon as the viewer closes.
+///   `AVPlayerViewController`, and the temporary file is removed as soon as the page closes.
 struct SecureMediaViewer: View {
     @EnvironmentObject private var appModel: AppModel
     @Environment(\.dismiss) private var dismiss
 
-    let item: VaultItem
+    let items: [VaultItem]
+    @State private var currentItemID: UUID
 
-    @State private var photoImage: UIImage?
-    @State private var preparedVideoURL: URL?
-    /// Legacy silent companion clip (`.mp4`), played while pressing the photo.
-    @State private var preparedLiveURL: URL?
-    /// Temporary still + `.mov` used only to build a real system Live Photo.
-    @State private var preparedLivePhotoImageURL: URL?
-    @State private var preparedLivePhotoMovieURL: URL?
-    @State private var systemLivePhoto: PHLivePhoto?
-    @State private var isLivePressing = false
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    init(items: [VaultItem], initialItem: VaultItem) {
+        let filtered = items.isEmpty ? [initialItem] : items
+        if filtered.contains(where: { $0.id == initialItem.id }) {
+            self.items = filtered
+        } else {
+            self.items = [initialItem] + filtered
+        }
+        _currentItemID = State(initialValue: initialItem.id)
+    }
 
-    private var repository: VaultRepository { appModel.repository }
+    private var currentItem: VaultItem {
+        items.first(where: { $0.id == currentItemID }) ?? items[0]
+    }
+
+    private var currentIndex: Int? {
+        items.firstIndex(where: { $0.id == currentItemID })
+    }
 
     var body: some View {
         ZStack {
             Color.black
                 .ignoresSafeArea()
 
-            content
+            TabView(selection: $currentItemID) {
+                ForEach(items) { item in
+                    Group {
+                        if item.id == currentItemID {
+                            SingleMediaPageView(item: item) {
+                                dismiss()
+                            }
+                            .environmentObject(appModel)
+                        } else {
+                            Color.black
+                        }
+                    }
+                    .tag(item.id)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea()
 
             VStack {
                 HStack(spacing: 12) {
@@ -57,11 +80,18 @@ struct SecureMediaViewer: View {
 
                     Spacer(minLength: 8)
 
-                    Text(item.displayName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.92))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    VStack(spacing: 2) {
+                        Text(currentItem.displayName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.92))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if items.count > 1, let idx = currentIndex {
+                            Text("\(idx + 1) / \(items.count)")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.62))
+                        }
+                    }
 
                     Spacer(minLength: 8)
 
@@ -84,6 +114,35 @@ struct SecureMediaViewer: View {
             .zIndex(2)
         }
         .statusBarHidden(true)
+    }
+}
+
+private struct SingleMediaPageView: View {
+    @EnvironmentObject private var appModel: AppModel
+    let item: VaultItem
+    let onClose: () -> Void
+
+    @State private var photoImage: UIImage?
+    @State private var preparedVideoURL: URL?
+    /// Legacy silent companion clip (`.mp4`), played while pressing the photo.
+    @State private var preparedLiveURL: URL?
+    /// Temporary still + `.mov` used only to build a real system Live Photo.
+    @State private var preparedLivePhotoImageURL: URL?
+    @State private var preparedLivePhotoMovieURL: URL?
+    @State private var systemLivePhoto: PHLivePhoto?
+    @State private var isLivePressing = false
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+
+    private var repository: VaultRepository { appModel.repository }
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            content
+        }
         .task(id: item.id) {
             await loadContent()
         }
@@ -233,7 +292,7 @@ struct SecureMediaViewer: View {
                 .padding(.horizontal, 36)
             if showsCloseButton {
                 Button("返回图库") {
-                    dismiss()
+                    onClose()
                 }
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 20)
@@ -280,7 +339,7 @@ struct SecureMediaViewer: View {
         case .video:
             do {
                 let url = try await repository.prepareViewerFileAsync(for: item)
-                // The repository continuation is not cancellation-aware. If the viewer
+                // The repository continuation is not cancellation-aware. If the page
                 // already closed, erase the decrypted temporary file immediately.
                 guard !Task.isCancelled else {
                     repository.removeViewerFile(at: url)

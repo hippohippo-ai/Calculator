@@ -94,6 +94,12 @@ struct VaultKeyEnvelope: Codable, Equatable {
     var isUsingDefaultPassword: Bool
 }
 
+/// Result of matching a typed calculator sequence against the primary or decoy vault.
+struct UnlockedVaultAccess {
+    let profile: VaultProfile
+    let masterKey: SymmetricKey
+}
+
 enum PasswordServiceError: LocalizedError, Equatable {
     case incorrectPassword
     case invalidNewGalleryPassword
@@ -174,7 +180,7 @@ final class PasswordService {
 
     // MARK: - Gallery password
 
-    /// Returns the unwrapped vault master key when the password is correct.
+    /// Returns the unwrapped vault master key when the primary password is correct.
     /// Throws `.incorrectPassword` for any wrong candidate; callers must not expose the difference.
     func unlockGalleryMasterKey(with password: String) throws -> SymmetricKey {
         guard let envelope = try loadGalleryEnvelope() else {
@@ -186,10 +192,26 @@ final class PasswordService {
         return try openMasterKey(envelope: envelope, password: password)
     }
 
-    /// Checks the current gallery unlock password without changing vault state or keys.
-    func verifyGalleryPassword(_ password: String) -> Bool {
+    /// Matches the typed sequence against the primary vault first, then the decoy vault.
+    /// Both use the same silent failure so the calculator never reveals which vault exists.
+    func unlockAnyVault(with candidate: String) throws -> UnlockedVaultAccess {
+        if let primaryEnvelope = try loadEnvelope(account: VaultProfile.primary.envelopeAccount),
+           isPasswordFormatValid(candidate, for: primaryEnvelope),
+           let primaryKey = try? openMasterKey(envelope: primaryEnvelope, password: candidate) {
+            return UnlockedVaultAccess(profile: .primary, masterKey: primaryKey)
+        }
+        if let decoyEnvelope = try loadEnvelope(account: VaultProfile.decoy.envelopeAccount),
+           isPasswordFormatValid(candidate, for: decoyEnvelope),
+           let decoyKey = try? openMasterKey(envelope: decoyEnvelope, password: candidate) {
+            return UnlockedVaultAccess(profile: .decoy, masterKey: decoyKey)
+        }
+        throw PasswordServiceError.incorrectPassword
+    }
+
+    /// Checks the selected vault's unlock password without changing vault state or keys.
+    func verifyGalleryPassword(_ password: String, profile: VaultProfile = .primary) -> Bool {
         do {
-            guard let envelope = try loadGalleryEnvelope(),
+            guard let envelope = try loadEnvelope(account: profile.envelopeAccount),
                   isPasswordFormatValid(password, for: envelope) else { return false }
             _ = try openMasterKey(envelope: envelope, password: password)
             return true
@@ -201,15 +223,23 @@ final class PasswordService {
     /// Re-wraps the existing master key under a new six-character password in the current
     /// format. Vault files are not re-encrypted. Old legacy passwords are still accepted as
     /// `oldPassword` so the envelope can be upgraded in place.
-    func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
-        guard let envelope = try loadGalleryEnvelope() else {
-            throw PasswordServiceError.notInitialized
-        }
+    func changeGalleryPassword(
+        oldPassword: String,
+        newPassword: String,
+        profile: VaultProfile = .primary
+    ) throws {
         guard PasswordPolicy.isValidGalleryPassword(newPassword) else {
             throw PasswordServiceError.invalidNewGalleryPassword
         }
         guard oldPassword != newPassword else {
             throw PasswordServiceError.newPasswordMatchesOld
+        }
+        let otherProfile: VaultProfile = profile == .primary ? .decoy : .primary
+        if verifyGalleryPassword(newPassword, profile: otherProfile) {
+            throw PasswordServiceError.cryptoFailure("不能与另一套图库密码相同。")
+        }
+        guard let envelope = try loadEnvelope(account: profile.envelopeAccount) else {
+            throw PasswordServiceError.notInitialized
         }
         guard isPasswordFormatValid(oldPassword, for: envelope) else {
             throw PasswordServiceError.incorrectPassword
@@ -220,13 +250,13 @@ final class PasswordService {
             isUsingDefaultPassword: false,
             existingMasterKey: masterKey
         )
-        try saveGalleryEnvelope(newEnvelope)
+        try saveEnvelope(newEnvelope, account: profile.envelopeAccount)
     }
 
-    /// True while the stored envelope still uses the legacy numeric-only password format.
-    func isUsingLegacyGalleryPasswordFormat() -> Bool {
+    /// True while the selected vault's stored envelope still uses the legacy numeric format.
+    func isUsingLegacyGalleryPasswordFormat(profile: VaultProfile = .primary) -> Bool {
         do {
-            guard let envelope = try loadGalleryEnvelope() else { return false }
+            guard let envelope = try loadEnvelope(account: profile.envelopeAccount) else { return false }
             return envelope.version < 2
         } catch {
             return false
@@ -235,8 +265,40 @@ final class PasswordService {
 
     /// Reads the non-secret hint stored with the envelope: true only while the factory
     /// default password is still in use.
-    func isUsingGalleryDefaultPassword() -> Bool {
-        (try? loadGalleryEnvelope())?.isUsingDefaultPassword ?? false
+    func isUsingGalleryDefaultPassword(profile: VaultProfile = .primary) -> Bool {
+        (try? loadEnvelope(account: profile.envelopeAccount))?.isUsingDefaultPassword ?? false
+    }
+
+    // MARK: - Decoy vault
+
+    var hasDecoyVaultConfigured: Bool {
+        KeychainStore.data(for: VaultProfile.decoy.envelopeAccount) != nil
+    }
+
+    /// Creates the independent decoy vault envelope after verifying the primary password.
+    /// The decoy vault starts empty with its own random master key.
+    func configureDecoyPassword(primaryPassword: String, decoyPassword: String) throws {
+        guard verifyGalleryPassword(primaryPassword, profile: .primary) else {
+            throw PasswordServiceError.incorrectPassword
+        }
+        guard PasswordPolicy.isValidGalleryPassword(decoyPassword) else {
+            throw PasswordServiceError.invalidNewGalleryPassword
+        }
+        guard !verifyGalleryPassword(decoyPassword, profile: .primary) else {
+            throw PasswordServiceError.cryptoFailure("诱饵密码不能与主图库解锁密码相同。")
+        }
+        guard !hasDecoyVaultConfigured else {
+            throw PasswordServiceError.cryptoFailure("诱饵图库已存在，请先停用后再重新设置。")
+        }
+        let envelope = try makeEnvelope(password: decoyPassword, isUsingDefaultPassword: false)
+        try saveEnvelope(envelope, account: VaultProfile.decoy.envelopeAccount)
+    }
+
+    /// Removes the decoy envelope and erases the entire decoy vault directory.
+    func removeDecoyVault() {
+        KeychainStore.remove(account: VaultProfile.decoy.envelopeAccount)
+        let decoyPaths = VaultPaths(profile: .decoy)
+        try? FileManager.default.removeItem(at: decoyPaths.root)
     }
 
     // MARK: - Export password (completely independent)
@@ -284,7 +346,15 @@ final class PasswordService {
     // MARK: - Private
 
     private func loadGalleryEnvelope() throws -> VaultKeyEnvelope? {
-        guard let data = KeychainStore.data(for: Self.galleryEnvelopeAccount) else { return nil }
+        try loadEnvelope(account: VaultProfile.primary.envelopeAccount)
+    }
+
+    private func saveGalleryEnvelope(_ envelope: VaultKeyEnvelope) throws {
+        try saveEnvelope(envelope, account: VaultProfile.primary.envelopeAccount)
+    }
+
+    private func loadEnvelope(account: String) throws -> VaultKeyEnvelope? {
+        guard let data = KeychainStore.data(for: account) else { return nil }
         do {
             return try JSONDecoder().decode(VaultKeyEnvelope.self, from: data)
         } catch {
@@ -292,7 +362,7 @@ final class PasswordService {
         }
     }
 
-    private func saveGalleryEnvelope(_ envelope: VaultKeyEnvelope) throws {
+    private func saveEnvelope(_ envelope: VaultKeyEnvelope, account: String) throws {
         let data: Data
         do {
             data = try JSONEncoder().encode(envelope)
@@ -300,7 +370,7 @@ final class PasswordService {
             throw PasswordServiceError.cryptoFailure("无法编码密钥信封")
         }
         do {
-            try KeychainStore.setData(data, account: Self.galleryEnvelopeAccount)
+            try KeychainStore.setData(data, account: account)
         } catch {
             throw PasswordServiceError.keychainFailure(error.localizedDescription)
         }

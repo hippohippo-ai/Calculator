@@ -18,6 +18,7 @@ struct VaultHomeView: View {
 
     @State private var activeSheet: VaultSheet?
     @State private var pendingExportStart: ExportStartRequest?
+    @State private var searchText = ""
     @State private var showFileImporter = false
     @State private var photoModal: PhotoModal?
     @State private var quickActionsFrame: CGRect = .zero
@@ -43,6 +44,10 @@ struct VaultHomeView: View {
                             }
                         }
 
+                        if !isSelecting && (!visibleItems.isEmpty || !visibleFoldersForSelection.isEmpty || !searchText.isEmpty) {
+                            searchBar
+                        }
+
                         if openedFolder == nil {
                             rootContent
                         } else {
@@ -66,8 +71,8 @@ struct VaultHomeView: View {
         }
         .fullScreenCover(item: $photoModal) { modal in
             switch modal {
-            case .viewer(let item):
-                SecureMediaViewer(item: item)
+            case .viewer(let item, let items):
+                SecureMediaViewer(items: items, initialItem: item)
                     .environmentObject(appModel)
             case .editor(let item):
                 PhotoEditorView(item: item)
@@ -90,6 +95,7 @@ struct VaultHomeView: View {
             guard let request = request else { return }
             currentCategory = request.category
             openedFolderID = nil
+            searchText = ""
             endSelection()
         }
         .onChange(of: repository.folders) { folders in
@@ -143,12 +149,83 @@ struct VaultHomeView: View {
         return sortItems(repository.items.filter { $0.category == currentCategory && $0.folderID == folder.id })
     }
 
+    private var filteredCategoryFolders: [VaultFolder] {
+        filterFolders(categoryFolders)
+    }
+
+    private var filteredRootLooseItems: [VaultItem] {
+        filterItems(rootLooseItems)
+    }
+
+    private var filteredFolderItems: [VaultItem] {
+        filterItems(folderItems)
+    }
+
     private var visibleItems: [VaultItem] {
-        openedFolder == nil ? rootLooseItems : folderItems
+        openedFolder == nil ? filteredRootLooseItems : filteredFolderItems
     }
 
     private var visibleFoldersForSelection: [VaultFolder] {
-        openedFolder == nil ? categoryFolders : []
+        openedFolder == nil ? filteredCategoryFolders : []
+    }
+
+    private func filterItems(_ items: [VaultItem]) -> [VaultItem] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return items }
+        return items.filter { item in
+            item.displayName.localizedCaseInsensitiveContains(keyword)
+                || (item.lensTag?.localizedCaseInsensitiveContains(keyword) ?? false)
+        }
+    }
+
+    private func filterFolders(_ folders: [VaultFolder]) -> [VaultFolder] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return folders }
+        return folders.filter { $0.name.localizedCaseInsensitiveContains(keyword) }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(AppTheme.tertiaryLabel)
+            TextField("搜索文件名或镜头标识", text: $searchText)
+                .font(.system(size: 14))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(AppTheme.tertiaryLabel)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(AppTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var searchEmptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 26, weight: .regular))
+                .foregroundColor(AppTheme.tertiaryLabel)
+            Text("没有匹配的文件")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(AppTheme.secondaryLabel)
+            Text("试试其他关键词，或清除搜索。")
+                .font(.system(size: 12))
+                .foregroundColor(AppTheme.tertiaryLabel)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .cardStyle(padding: 0)
     }
 
     private var totalInCategory: Int {
@@ -161,7 +238,7 @@ struct VaultHomeView: View {
 
     private var headerSubtitle: String {
         if openedFolder != nil {
-            return "\(currentCategory.title) · \(folderItems.count) 个项目"
+            return "\(currentCategory.title) · \(filteredFolderItems.count) 个项目"
         }
         return "\(currentCategory.englishTitle) · 加密图库 · \(totalInCategory) 项"
     }
@@ -192,6 +269,7 @@ struct VaultHomeView: View {
             if openedFolder != nil {
                 Button {
                     openedFolderID = nil
+                    searchText = ""
                     endSelection()
                 } label: {
                     HStack(spacing: 2) {
@@ -358,13 +436,6 @@ struct VaultHomeView: View {
             quickActionsRow
         }
 
-        if !categoryFolders.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                VaultSectionHeader(title: "文件夹", count: categoryFolders.count)
-                foldersView(categoryFolders)
-            }
-        }
-
         if categoryFolders.isEmpty, rootLooseItems.isEmpty {
             VaultEmptyStateView(
                 category: currentCategory,
@@ -374,21 +445,34 @@ struct VaultHomeView: View {
                 onCreateFolder: { activeSheet = .folderEditor(.create(category: currentCategory)) }
             )
             .cardStyle(padding: 0)
+        } else if filteredCategoryFolders.isEmpty, filteredRootLooseItems.isEmpty {
+            searchEmptyState
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                VaultSectionHeader(
-                    title: "默认文件夹",
-                    count: rootLooseItems.count,
-                    trailingText: rootLooseItems.isEmpty ? nil : "散落文件"
-                )
-                if rootLooseItems.isEmpty {
-                    Text("默认文件夹中暂无散落文件。拍摄的照片和视频会直接加密保存在这里。")
-                        .font(.system(size: 12))
-                        .foregroundColor(AppTheme.tertiaryLabel)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 4)
-                } else {
-                    itemsView(rootLooseItems)
+            if !filteredCategoryFolders.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    VaultSectionHeader(title: "文件夹", count: filteredCategoryFolders.count)
+                    foldersView(filteredCategoryFolders)
+                }
+            }
+
+            if !filteredRootLooseItems.isEmpty
+                || categoryFolders.isEmpty
+                || searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    VaultSectionHeader(
+                        title: "默认文件夹",
+                        count: filteredRootLooseItems.count,
+                        trailingText: filteredRootLooseItems.isEmpty ? nil : "散落文件"
+                    )
+                    if filteredRootLooseItems.isEmpty {
+                        Text("默认文件夹中暂无散落文件。拍摄的照片和视频会直接加密保存在这里。")
+                            .font(.system(size: 12))
+                            .foregroundColor(AppTheme.tertiaryLabel)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 4)
+                    } else {
+                        itemsView(filteredRootLooseItems)
+                    }
                 }
             }
         }
@@ -409,14 +493,16 @@ struct VaultHomeView: View {
                 onCreateFolder: {}
             )
             .cardStyle(padding: 0)
+        } else if filteredFolderItems.isEmpty {
+            searchEmptyState
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 VaultSectionHeader(
                     title: "文件",
-                    count: folderItems.count,
+                    count: filteredFolderItems.count,
                     trailingText: displayMode == .grid ? "网格" : "列表"
                 )
-                itemsView(folderItems)
+                itemsView(filteredFolderItems)
             }
         }
     }
@@ -595,6 +681,11 @@ struct VaultHomeView: View {
             openItem(item)
         } label: {
             Label(item.mediaKind == .document ? "快速查看" : "打开", systemImage: "eye")
+        }
+        Button {
+            activeSheet = .itemRenamer(item)
+        } label: {
+            Label("重命名", systemImage: "pencil")
         }
         if item.mediaKind == .photo {
             Button {
@@ -781,6 +872,7 @@ struct VaultHomeView: View {
     private func folderMenu(_ folder: VaultFolder) -> some View {
         Button {
             openedFolderID = folder.id
+            searchText = ""
             endSelection()
         } label: {
             Label("打开文件夹", systemImage: "folder")
@@ -1009,12 +1101,14 @@ struct VaultHomeView: View {
         if category == currentCategory {
             if openedFolderID != nil {
                 openedFolderID = nil
+                searchText = ""
                 endSelection()
             }
             return
         }
         currentCategory = category
         openedFolderID = nil
+        searchText = ""
         endSelection()
     }
 
@@ -1030,7 +1124,11 @@ struct VaultHomeView: View {
         if item.mediaKind == .document {
             activeSheet = .quickLook(item)
         } else {
-            photoModal = .viewer(item)
+            var mediaItems = visibleItems.filter { $0.mediaKind != .document }
+            if !mediaItems.contains(where: { $0.id == item.id }) {
+                mediaItems.insert(item, at: 0)
+            }
+            photoModal = .viewer(item: item, items: mediaItems)
         }
     }
 
@@ -1039,6 +1137,7 @@ struct VaultHomeView: View {
             toggleFolderSelection(folder)
         } else {
             openedFolderID = folder.id
+            searchText = ""
         }
     }
 
@@ -1273,6 +1372,7 @@ struct VaultHomeView: View {
                     case .success:
                         if openedFolderID == folder.id {
                             openedFolderID = nil
+                            searchText = ""
                             endSelection()
                         }
                     case .failure(let error):
@@ -1321,7 +1421,12 @@ struct VaultHomeView: View {
         guard let start = pendingExportStart else { return }
         pendingExportStart = nil
         DispatchQueue.main.async {
-            appModel.startExport(plan: start.plan, format: start.format, password: start.password)
+            appModel.startExport(
+                plan: start.plan,
+                format: start.format,
+                password: start.password,
+                stripMetadata: start.stripMetadata
+            )
         }
     }
 
@@ -1348,15 +1453,18 @@ struct VaultHomeView: View {
                 endSelection()
             }
         case .export(let pending):
-            ExportSheetView(pending: pending, onConfirm: { format, password in
+            ExportSheetView(pending: pending, onConfirm: { format, password, stripMetadata in
                 endSelection()
                 pendingExportStart = ExportStartRequest(
                     plan: pending.plan,
                     format: format,
-                    password: password
+                    password: password,
+                    stripMetadata: stripMetadata
                 )
             })
             .environmentObject(appModel)
+        case .itemRenamer(let item):
+            ItemRenameView(item: item, repository: repository)
         case .quickLook(let item):
             QuickLookSheet(item: item)
                 .environmentObject(appModel)
@@ -1374,6 +1482,7 @@ private enum VaultSheet: Identifiable {
     case move(MoveItemRequest)
     case export(PendingExport)
     case quickLook(VaultItem)
+    case itemRenamer(VaultItem)
 
     var id: String {
         switch self {
@@ -1391,18 +1500,20 @@ private enum VaultSheet: Identifiable {
             return "export-\(pending.id.uuidString)"
         case .quickLook(let item):
             return "quickLook-\(item.id.uuidString)"
+        case .itemRenamer(let item):
+            return "renameItem-\(item.id.uuidString)"
         }
     }
 }
 
 /// Full-screen photo presentation: viewing or non-destructive editing.
 private enum PhotoModal: Identifiable {
-    case viewer(VaultItem)
+    case viewer(item: VaultItem, items: [VaultItem])
     case editor(VaultItem)
 
     var id: String {
         switch self {
-        case .viewer(let item):
+        case .viewer(let item, _):
             return "viewer-\(item.id.uuidString)"
         case .editor(let item):
             return "editor-\(item.id.uuidString)"

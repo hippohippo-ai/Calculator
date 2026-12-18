@@ -49,7 +49,7 @@ final class CameraService: ObservableObject {
     }
 
     private let hardware: CameraHardwareService
-    private let paths: VaultPaths
+    private var paths: VaultPaths
     private let sessionQueue = DispatchQueue(label: "com.discreetvault.camera.session", qos: .userInitiated)
 
     private var state: CameraState = .idle
@@ -87,6 +87,13 @@ final class CameraService: ObservableObject {
     init(hardware: CameraHardwareService, paths: VaultPaths) {
         self.hardware = hardware
         self.paths = paths
+    }
+
+    /// Switches the camera's working directory when the active vault profile changes.
+    /// Only allowed while idle so an in-flight recording never changes destination.
+    func updatePaths(_ newPaths: VaultPaths) {
+        guard case .idle = state else { return }
+        paths = newPaths
     }
 
     /// True while starting, running or draining. Used by `AppModel` to prevent a new

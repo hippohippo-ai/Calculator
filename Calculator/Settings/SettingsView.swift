@@ -122,6 +122,49 @@ struct SettingsView: View {
                     Text("在图库主界面（分类根目录）向左滑动进入纯黑相机：点击屏幕或按音量下键拍照，长按屏幕录像、松手停止；向右滑动或双指双击退出并自动保存。拍照全程静音，无闪光灯与手电筒。")
                 }
 
+                if !appModel.isDecoySession {
+                    Section {
+                        NavigationLink {
+                            DecoyPasswordView()
+                        } label: {
+                            settingsRow(
+                                icon: "theatermasks.fill",
+                                color: AppTheme.orange,
+                                title: "诱饵图库与伪装密码",
+                                subtitle: appModel.hasDecoyVaultConfigured
+                                    ? "已开启 · 使用另一套密码进入独立空间"
+                                    : "未开启 · 可设置第二套密码进入独立图库"
+                            )
+                        }
+                    } header: {
+                        Text("诱饵图库")
+                    } footer: {
+                        Text("设置第二套 6 位密码后，在计算器输入该密码并按 = 会进入独立的诱饵图库；主图库与诱饵图库的文件、索引和主密钥完全隔离。诱饵图库中不会显示此设置入口。")
+                    }
+                }
+
+                Section {
+                    Toggle(isOn: $settings.stripMetadataOnExport) {
+                        HStack(spacing: 12) {
+                            IconBadge(systemName: "eye.slash.fill", color: AppTheme.accent, size: 30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("导出时清除照片 GPS 与 EXIF")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(AppTheme.label)
+                                Text("重新编码 JPG / HEIC / PNG / TIFF 并移除拍摄信息；DNG 原片保持原样")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(AppTheme.secondaryLabel)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .tint(AppTheme.accent)
+                } header: {
+                    Text("导出隐私")
+                } footer: {
+                    Text("开启后，每次导出默认剥离照片中的 GPS 经纬度、设备型号、拍摄时间等 EXIF / IPTC 元数据，同时保留画面方向。仍可在导出面板中为单次导出关闭。")
+                }
+
                 Section {
                     infoRow(icon: "folder.fill", title: "加密存储位置", value: "Library/Application Support/.VaultData/")
                     infoRow(icon: "checkmark.shield.fill", title: "文件保护等级", value: "FileProtectionType.complete")

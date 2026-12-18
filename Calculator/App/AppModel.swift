@@ -27,6 +27,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published private(set) var isDefaultGalleryPassword = true
     @Published private(set) var isLegacyGalleryPassword = false
     @Published private(set) var isDefaultExportPassword = true
+    @Published private(set) var currentProfile: VaultProfile = .primary
+    @Published private(set) var hasDecoyVaultConfigured = false
     @Published private(set) var importProgress: ImportProgressInfo?
     @Published private(set) var exportProgress: ExportProgressInfo?
     @Published var shareRequest: ExportShareRequest?
@@ -61,6 +63,9 @@ final class AppModel: NSObject, ObservableObject {
     /// True while the disguise calculator shows a non-idle value (for example a partially
     /// typed unlock candidate). The app-switcher snapshot is covered only in that case.
     private var calculatorHasActiveInput = false
+    private var unlockAttemptInFlight = false
+    private var cameraSessionProfile: VaultProfile = .primary
+    private let unlockRateLimiter = UnlockRateLimiter()
     private let passwordWorkQueue = DispatchQueue(label: "com.discreetvault.security.password", qos: .userInitiated)
     /// Invalidates in-flight password checks and Face ID prompts after a lock or unlock.
     private var unlockSessionID = UUID()
@@ -74,9 +79,13 @@ final class AppModel: NSObject, ObservableObject {
 
     override init() {
         let paths = VaultPaths()
+        let decoyPaths = VaultPaths(profile: .decoy)
         let hardware = CameraHardwareService()
         let cameraService = CameraService(hardware: hardware, paths: paths)
-        let exporter = ArchiveExporter(exportTempDirectory: paths.exportTempDirectory)
+        let exporter = ArchiveExporter(
+            exportTempDirectory: paths.exportTempDirectory,
+            secondaryExportTempDirectory: decoyPaths.exportTempDirectory
+        )
 
         self.paths = paths
         self.settings = SettingsStore()
@@ -108,8 +117,9 @@ final class AppModel: NSObject, ObservableObject {
         } catch {
             // The export sheet surfaces a clear error if the export password is unavailable.
         }
-        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat()
+        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: .primary)
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+        hasDecoyVaultConfigured = passwords.hasDecoyVaultConfigured
 
         do {
             try paths.prepare()
@@ -117,6 +127,7 @@ final class AppModel: NSObject, ObservableObject {
             // Storage errors are surfaced when the user tries to unlock the vault.
         }
         SecureFileStore.removeContents(of: paths.exportTempDirectory)
+        SecureFileStore.removeContents(of: VaultPaths(profile: .decoy).exportTempDirectory)
 
         // Drop lenses that are unavailable or incompatible with this device while keeping
         // the user's valid choices. An empty selection is allowed and falls back at runtime.
@@ -175,14 +186,16 @@ final class AppModel: NSObject, ObservableObject {
     /// password is correct and Face ID is enabled, Face ID must succeed before the vault
     /// unlocks; when Face ID is off, the vault unlocks directly.
     func attemptUnlock(with candidate: String) {
-        guard screen == .calculator, activeFaceIDRequestID == nil else { return }
+        guard screen == .calculator, activeFaceIDRequestID == nil, !unlockAttemptInFlight else { return }
+        guard unlockRateLimiter.canAttempt() else { return }
+        unlockAttemptInFlight = true
         let sessionID = unlockSessionID
         let service = passwords
         let workQueue = passwordWorkQueue
         workQueue.async { [weak self] in
-            let outcome: Result<SymmetricKey, Error>
+            let outcome: Result<UnlockedVaultAccess, Error>
             do {
-                outcome = .success(try service.unlockGalleryMasterKey(with: candidate))
+                outcome = .success(try service.unlockAnyVault(with: candidate))
             } catch {
                 outcome = .failure(error)
             }
@@ -192,24 +205,30 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    private func handleUnlockPasswordOutcome(_ outcome: Result<SymmetricKey, Error>, sessionID: UUID) {
+    private func handleUnlockPasswordOutcome(_ outcome: Result<UnlockedVaultAccess, Error>, sessionID: UUID) {
+        if unlockSessionID == sessionID {
+            unlockAttemptInFlight = false
+        }
         guard screen == .calculator,
               unlockSessionID == sessionID,
               activeFaceIDRequestID == nil else { return }
+        guard unlockRateLimiter.canAttempt() else { return }
         switch outcome {
         case .failure:
             // Wrong format/password or keychain failure: stay on the calculator with no hint.
+            unlockRateLimiter.recordFailure()
             return
-        case .success(let masterKey):
+        case .success(let access):
+            unlockRateLimiter.recordSuccess()
             if settings.faceIDEnabled {
-                beginFaceIDUnlock(with: masterKey, sessionID: sessionID)
+                beginFaceIDUnlock(with: access, sessionID: sessionID)
             } else {
-                finishGalleryUnlock(with: masterKey)
+                finishGalleryUnlock(with: access)
             }
         }
     }
 
-    private func beginFaceIDUnlock(with masterKey: SymmetricKey, sessionID: UUID) {
+    private func beginFaceIDUnlock(with access: UnlockedVaultAccess, sessionID: UUID) {
         // Face ID is enabled by the user, so a successful Face ID check is mandatory while
         // Face ID is usable. A temporary lockout requires the device passcode first; if
         // Face ID has been removed or disabled at the system level (which cannot be done
@@ -223,7 +242,7 @@ final class AppModel: NSObject, ObservableObject {
             return
         case .notEnrolled, .passcodeNotSet, .unsupported, .unavailable:
             settings.faceIDEnabled = false
-            finishGalleryUnlock(with: masterKey)
+            finishGalleryUnlock(with: access)
             return
         }
 
@@ -248,25 +267,27 @@ final class AppModel: NSObject, ObservableObject {
                       self.unlockSessionID == sessionID else {
                     return
                 }
-                self.finishGalleryUnlock(with: masterKey)
+                self.finishGalleryUnlock(with: access)
             }
         }
     }
 
-    private func finishGalleryUnlock(with masterKey: SymmetricKey) {
+    private func finishGalleryUnlock(with access: UnlockedVaultAccess) {
         guard screen == .calculator else { return }
         do {
-            try repository.unlock(with: masterKey)
+            try repository.unlock(with: access.masterKey, profile: access.profile)
         } catch {
             // The password was correct but storage failed. Do not misreport it as a wrong
             // password; show a neutral storage error and leave the calculator usable.
             alert = AppAlert(title: "无法打开图库", message: error.localizedDescription)
             return
         }
+        cameraService.updatePaths(VaultPaths(profile: access.profile))
+        currentProfile = access.profile
 
         unlockSessionID = UUID()
-        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword()
-        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat()
+        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword(profile: access.profile)
+        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: access.profile)
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
         vaultEpoch = UUID()
         let epoch = vaultEpoch
@@ -341,10 +362,11 @@ final class AppModel: NSObject, ObservableObject {
             return
         }
         let epoch = vaultEpoch
+        let profile = currentProfile
         let service = passwords
         let workQueue = passwordWorkQueue
         workQueue.async { [weak self] in
-            let isValid = service.verifyGalleryPassword(password)
+            let isValid = service.verifyGalleryPassword(password, profile: profile)
             DispatchQueue.main.async {
                 guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else {
                     completion(false)
@@ -356,14 +378,66 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
-        try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword)
-        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword()
-        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat()
+        let profile = currentProfile
+        try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword, profile: profile)
+        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword(profile: profile)
+        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: profile)
     }
 
     func changeExportPassword(oldPassword: String, newPassword: String) throws {
         try passwords.changeExportPassword(oldPassword: oldPassword, newPassword: newPassword)
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+    }
+
+    var isDecoySession: Bool { currentProfile == .decoy }
+
+    /// Creates the independent decoy vault. Only available from the primary vault.
+    /// Password derivation runs off the main thread so the UI stays responsive.
+    func configureDecoyPassword(
+        primaryPassword: String,
+        decoyPassword: String,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        guard currentProfile == .primary else {
+            completion(.failure(PasswordServiceError.cryptoFailure("诱饵图库只能在主图库中设置。")))
+            return
+        }
+        let service = passwords
+        passwordWorkQueue.async { [weak self] in
+            let result: Result<Void, Error>
+            do {
+                try service.configureDecoyPassword(primaryPassword: primaryPassword, decoyPassword: decoyPassword)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    completion(result)
+                    return
+                }
+                if case .success = result {
+                    self.hasDecoyVaultConfigured = service.hasDecoyVaultConfigured
+                }
+                completion(result)
+            }
+        }
+    }
+
+    /// Erases the decoy vault and its envelope. Only available from the primary vault.
+    func removeDecoyVault(completion: @escaping () -> Void) {
+        guard currentProfile == .primary else {
+            completion()
+            return
+        }
+        let service = passwords
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            service.removeDecoyVault()
+            DispatchQueue.main.async {
+                self?.hasDecoyVaultConfigured = false
+                completion()
+            }
+        }
     }
 
     // MARK: - App lifecycle & hard lock
@@ -463,6 +537,7 @@ final class AppModel: NSObject, ObservableObject {
         let deferExporterCleanup = delayedShareToCleanup != nil
         SystemUIGuard.shared.cancelAll()
         unlockSessionID = UUID()
+        unlockAttemptInFlight = false
         activeFaceIDRequestID = nil
         activeFaceIDContext?.invalidate()
         activeFaceIDContext = nil
@@ -511,14 +586,21 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func finishHardLockCleanup(preservingActiveShare: Bool = false, skipExporterCleanup: Bool = false) {
+        let activePaths = repository.currentPaths()
         repository.lock()
         SecureFileStore.removeContents(of: paths.viewerTempDirectory)
         SecureFileStore.removeContents(of: paths.stagingDirectory)
+        if activePaths.root != paths.root {
+            SecureFileStore.removeContents(of: activePaths.viewerTempDirectory)
+            SecureFileStore.removeContents(of: activePaths.stagingDirectory)
+        }
         if !preservingActiveShare && !skipExporterCleanup {
             exporter.cancelAndCleanup(excluding: deferredShareDirectories)
             exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
         }
         repository.cleanupTransientDirectories()
+        currentProfile = .primary
+        cameraService.updatePaths(VaultPaths(profile: .primary))
     }
 
     private func scheduleDeferredShareCleanup(_ share: ExportShareRequest) {
@@ -549,6 +631,8 @@ final class AppModel: NSObject, ObservableObject {
 
         alert = nil
         shareRequest = nil
+        cameraSessionProfile = currentProfile
+        cameraService.updatePaths(VaultPaths(profile: currentProfile))
         screen = .camera
         isStoppingCamera = false
         UIApplication.shared.isIdleTimerDisabled = true
@@ -628,6 +712,14 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func deliverCameraMedia(_ pending: PendingCameraMedia, completion: @escaping (Bool) -> Void) {
+        let profile = cameraSessionProfile
+        // If the user already unlocked a different vault profile while the old camera
+        // session was draining, leave the raw file in its original `.work/camera` directory
+        // for recovery on the next unlock of that profile instead of importing it elsewhere.
+        guard currentProfile == profile else {
+            completion(false)
+            return
+        }
         let lensTag = pending.lens?.shortTag
         let originalName = pending.fileURL.lastPathComponent
         repository.importFileAsync(
@@ -638,7 +730,8 @@ final class AppModel: NSObject, ObservableObject {
             folderID: nil,
             lensTag: lensTag,
             recordedAt: pending.recordedAt,
-            liveVideoURL: pending.liveClipURL
+            liveVideoURL: pending.liveClipURL,
+            expectedProfile: profile
         ) { result in
             switch result {
             case .success:
@@ -653,9 +746,10 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Export
 
-    func startExport(plan: ExportPlan, format: ArchiveFormat, password: String) {
+    func startExport(plan: ExportPlan, format: ArchiveFormat, password: String, stripMetadata: Bool) {
         guard screen == .vault, exportProgress == nil, shareRequest == nil else { return }
         let epoch = vaultEpoch
+        let profile = currentProfile
         exportCancelled = false
         exportProgress = ExportProgressInfo(fraction: 0.0, message: "正在准备加密导出…")
 
@@ -663,6 +757,8 @@ final class AppModel: NSObject, ObservableObject {
             plan: plan,
             format: format,
             password: password,
+            exportTempDirectory: VaultPaths(profile: profile).exportTempDirectory,
+            stripPhotoMetadata: stripMetadata,
             decryptItem: { [weak self] item, encryptedFileNameOverride, destinationURL in
                 guard let self = self else {
                     throw VaultRepositoryError.locked
@@ -876,7 +972,9 @@ final class AppModel: NSObject, ObservableObject {
     func startDocumentImport(urls: [URL]) {
         guard screen == .vault, importTask == nil, !urls.isEmpty else { return }
         let epoch = vaultEpoch
-        let stagingRoot = paths.stagingDirectory
+        let initialPaths = repository.currentPaths()
+        let profile = initialPaths.profile
+        let stagingRoot = initialPaths.stagingDirectory
         importProgress = ImportProgressInfo(fraction: 0.0, message: "准备导入文件…")
 
         importTask = Task { [weak self] in
@@ -913,7 +1011,8 @@ final class AppModel: NSObject, ObservableObject {
                             source: .fileImport,
                             folderID: nil,
                             lensTag: nil,
-                            recordedAt: Date()
+                            recordedAt: Date(),
+                            expectedProfile: profile
                         ) { result in
                             continuation.resume(with: result)
                         }
@@ -1097,10 +1196,12 @@ extension ArchiveExporter {
     /// Used only when the owning `AppModel` is already gone.
     static func cleanupOrphanedSession(at directory: URL) {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        let root = support.appendingPathComponent(".VaultData", isDirectory: true)
-            .appendingPathComponent("tmp", isDirectory: true)
-            .appendingPathComponent("export", isDirectory: true)
-        guard VaultPaths.isInside(directory, directory: root) else { return }
+        let roots = [VaultProfile.primary, VaultProfile.decoy].map { profile in
+            support.appendingPathComponent(profile.rootDirectoryName, isDirectory: true)
+                .appendingPathComponent("tmp", isDirectory: true)
+                .appendingPathComponent("export", isDirectory: true)
+        }
+        guard roots.contains(where: { VaultPaths.isInside(directory, directory: $0) }) else { return }
         try? FileManager.default.removeItem(at: directory)
     }
 }

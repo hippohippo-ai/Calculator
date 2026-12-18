@@ -40,6 +40,9 @@ enum PhotoLibraryImportService {
         var assetIdentifiers: [String] = []
         var failedCount = 0
         let fm = FileManager.default
+        let initialPaths = repository.currentPaths()
+        let profile = initialPaths.profile
+        let stagingRoot = initialPaths.stagingDirectory
 
         for (index, result) in results.enumerated() {
             if Task.isCancelled { break }
@@ -49,7 +52,7 @@ enum PhotoLibraryImportService {
 
             let staged: StagedCopy?
             do {
-                staged = try await stageItem(provider: result.itemProvider, stagingRoot: repository.paths.stagingDirectory)
+                staged = try await stageItem(provider: result.itemProvider, stagingRoot: stagingRoot)
             } catch {
                 staged = nil
             }
@@ -71,7 +74,8 @@ enum PhotoLibraryImportService {
                     originalName: stagedCopy.displayName,
                     mediaKind: kind,
                     lensTag: nil,
-                    recordedAt: stagedCopy.creationDate ?? Date()
+                    recordedAt: stagedCopy.creationDate ?? Date(),
+                    expectedProfile: profile
                 )
                 importedItems.append(item)
                 if let identifier = result.assetIdentifier, !identifier.isEmpty {
@@ -276,7 +280,8 @@ enum PhotoLibraryImportService {
         originalName: String,
         mediaKind: VaultMediaKind,
         lensTag: String?,
-        recordedAt: Date
+        recordedAt: Date,
+        expectedProfile: VaultProfile
     ) async throws -> VaultItem {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<VaultItem, Error>) in
             repository.importFileAsync(
@@ -287,7 +292,8 @@ enum PhotoLibraryImportService {
                 folderID: nil,
                 lensTag: lensTag,
                 recordedAt: recordedAt,
-                liveVideoURL: liveVideoURL
+                liveVideoURL: liveVideoURL,
+                expectedProfile: expectedProfile
             ) { result in
                 continuation.resume(with: result)
             }
