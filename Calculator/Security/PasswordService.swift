@@ -236,7 +236,11 @@ final class PasswordService {
         }
         let otherProfile: VaultProfile = profile == .primary ? .decoy : .primary
         if verifyGalleryPassword(newPassword, profile: otherProfile) {
-            throw PasswordServiceError.cryptoFailure("不能与另一套图库密码相同。")
+            // Inside the decoy vault, never reveal that another vault exists.
+            let message = profile == .decoy
+                ? "该密码不可用，请更换其他数字与运算符组合。"
+                : "不能与诱饵图库密码相同。"
+            throw PasswordServiceError.cryptoFailure(message)
         }
         guard let envelope = try loadEnvelope(account: profile.envelopeAccount) else {
             throw PasswordServiceError.notInitialized

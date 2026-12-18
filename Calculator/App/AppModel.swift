@@ -751,6 +751,14 @@ final class AppModel: NSObject, ObservableObject {
                   !self.cameraService.isBusy,
                   self.deferredShares.isEmpty else { return }
             self.shouldTerminateAfterLockDrain = false
+            // Erase remaining temporary export data synchronously before exiting when the
+            // exporter is idle (an aborted async cleanup may still be queued). An active
+            // export stays protected by `.complete` protection and is purged on the next
+            // cold launch, so it never delays the opt-in exit.
+            if !self.exporter.hasActiveExport {
+                SecureFileStore.removeContents(of: self.paths.exportTempDirectory)
+                SecureFileStore.removeContents(of: VaultPaths(profile: .decoy).exportTempDirectory)
+            }
             // Self-signed / enterprise builds only. App Store builds should keep the
             // "terminateOnLock" setting off.
             exit(0)

@@ -31,12 +31,21 @@ enum KeychainStore {
     }
 
     static func data(for account: String) -> Data? {
+        try? dataIfPresent(for: account)
+    }
+
+    /// Returns the stored data, `nil` when no item exists, and throws for any other
+    /// Keychain failure so callers can distinguish a missing item from a transient error.
+    static func dataIfPresent(for account: String) throws -> Data? {
         var query = baseQuery(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess else { return nil }
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw KeychainStoreError.status(status)
+        }
         return result as? Data
     }
 

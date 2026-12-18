@@ -278,6 +278,13 @@ final class ArchiveExporter {
         }
     }
 
+    /// Thread-safe read of whether an export worker is still running or unwinding.
+    var hasActiveExport: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isExporting
+    }
+
     /// Aborts an in-flight export (7z is aborted immediately; ZIP stops at the next check)
     /// and erases any idle temporary export data. Plaintext staging is always protected by
     /// `.complete` file protection and is removed as soon as the worker unwinds. Sessions in

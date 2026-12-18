@@ -11,6 +11,11 @@ struct DecoyPasswordView: View {
     @State private var successMessage: String?
     @State private var isSubmitting = false
     @State private var showRemoveConfirmation = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case primary, decoy, confirm
+    }
 
     var body: some View {
         Form {
@@ -53,6 +58,8 @@ struct DecoyPasswordView: View {
             } else {
                 Section {
                     SecureField("主图库解锁密码", text: $primaryPassword)
+                        .focused($focusedField, equals: .primary)
+                        .keyboardType(.numberPad)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onChange(of: primaryPassword) { _, newValue in
@@ -71,6 +78,8 @@ struct DecoyPasswordView: View {
 
                 Section {
                     SecureField("诱饵密码（6 位数字或 + − × ÷）", text: $decoyPassword)
+                        .focused($focusedField, equals: .decoy)
+                        .keyboardType(.numberPad)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onChange(of: decoyPassword) { _, newValue in
@@ -82,6 +91,8 @@ struct DecoyPasswordView: View {
                             successMessage = nil
                         }
                     SecureField("再次输入诱饵密码", text: $confirmDecoyPassword)
+                        .focused($focusedField, equals: .confirm)
+                        .keyboardType(.numberPad)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onChange(of: confirmDecoyPassword) { _, newValue in
@@ -149,6 +160,22 @@ struct DecoyPasswordView: View {
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("诱饵图库")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if focusedField != .primary || !appModel.isLegacyGalleryPassword {
+                    ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
+                        Button(symbol) {
+                            insert(symbol)
+                        }
+                        .accessibilityLabel(operatorAccessibilityLabel(symbol))
+                    }
+                }
+                Spacer()
+                Button("完成") {
+                    focusedField = nil
+                }
+            }
+        }
         .alert("停用诱饵图库", isPresented: $showRemoveConfirmation) {
             Button("取消", role: .cancel) {}
             Button("停用并擦除", role: .destructive) {
@@ -165,8 +192,43 @@ struct DecoyPasswordView: View {
             && decoyPassword == confirmDecoyPassword
     }
 
+    private func insert(_ symbol: String) {
+        switch focusedField {
+        case .primary:
+            primaryPassword = PasswordPolicy.normalizeGalleryInput(
+                primaryPassword + symbol,
+                maxLength: PasswordPolicy.legacyGalleryMaxLength
+            )
+        case .decoy:
+            decoyPassword = PasswordPolicy.normalizeGalleryInput(
+                decoyPassword + symbol,
+                maxLength: PasswordPolicy.galleryLength
+            )
+        case .confirm:
+            confirmDecoyPassword = PasswordPolicy.normalizeGalleryInput(
+                confirmDecoyPassword + symbol,
+                maxLength: PasswordPolicy.galleryLength
+            )
+        case .none:
+            break
+        }
+        errorMessage = nil
+        successMessage = nil
+    }
+
+    private func operatorAccessibilityLabel(_ symbol: String) -> String {
+        switch symbol {
+        case "+": return "加号"
+        case "−": return "减号"
+        case "×": return "乘号"
+        case "÷": return "除号"
+        default: return symbol
+        }
+    }
+
     private func submit() {
         guard !isSubmitting else { return }
+        focusedField = nil
         errorMessage = nil
         successMessage = nil
         guard PasswordPolicy.isValidGalleryPassword(decoyPassword) else {

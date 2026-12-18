@@ -44,7 +44,10 @@ struct VaultHomeView: View {
                             }
                         }
 
-                        if !isSelecting && (!visibleItems.isEmpty || !visibleFoldersForSelection.isEmpty || !searchText.isEmpty) {
+                        // Keep an active search filter visible in selection mode so the user
+                        // can always see and clear it; hiding it would silently filter
+                        // "select all" with no visible reason.
+                        if !searchText.isEmpty || (!isSelecting && (!visibleItems.isEmpty || !visibleFoldersForSelection.isEmpty)) {
                             searchBar
                         }
 
@@ -193,6 +196,9 @@ struct VaultHomeView: View {
                 .font(.system(size: 14))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                // Keep the active filter visible but read-only while selecting so hidden
+                // selected items can never be toggled by an edited keyword.
+                .disabled(isSelecting)
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
