@@ -164,7 +164,7 @@ final class VolumeButtonMonitor {
             try audioSession.setActive(true)
             activatedAudioSession = true
             // Ignore any KVO churn caused by the category/activation change itself.
-            suppressUntil = Date().addingTimeInterval(0.35)
+            suppressUntil = max(suppressUntil, Date().addingTimeInterval(0.35))
         } catch {
             activatedAudioSession = false
             previousCategory = nil
@@ -266,7 +266,7 @@ final class VolumeButtonMonitor {
             }
             return
         }
-        suppressUntil = Date().addingTimeInterval(0.35)
+        suppressUntil = max(suppressUntil, Date().addingTimeInterval(0.35))
         slider.setValue(min(max(value, 0.0), 1.0), animated: false)
         slider.sendActions(for: .touchUpInside)
         onApplied?()

@@ -50,6 +50,11 @@ final class AppModel: NSObject, ObservableObject {
 
     private var importTask: Task<Void, Never>?
     private var exportCancelled = false
+    /// Export sessions whose share sheet was dismissed by backgrounding. Their temp
+    /// directories are erased after a short grace period so an external share target can
+    /// finish reading the archive, while `finishShare` and unlock cleanup must not erase
+    /// them early.
+    private var deferredShares: [UUID: ExportShareRequest] = [:]
     /// True while the disguise calculator shows a non-idle value (for example a partially
     /// typed unlock candidate). The app-switcher snapshot is covered only in that case.
     private var calculatorHasActiveInput = false
@@ -266,7 +271,8 @@ final class AppModel: NSObject, ObservableObject {
         calculatorHasActiveInput = false
         screen = .vault
         UIApplication.shared.isIdleTimerDisabled = false
-        exporter.cleanupIdleTempDirectories()
+        let deferredDirectories = Set(deferredShares.values.map { $0.sessionDirectory })
+        exporter.cleanupIdleTempDirectories(excluding: deferredDirectories)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
@@ -408,7 +414,18 @@ final class AppModel: NSObject, ObservableObject {
             isCovered = true
             PrivacyShield.shared.show()
         }
-        hardLock(preservingActiveShare: hasActiveShareSheet)
+        let activeShare = hasActiveShareSheet ? shareRequest : nil
+        if let activeShare = activeShare {
+            deferredShares[activeShare.id] = activeShare
+        }
+        // Really entering the background must dismiss the share sheet so returning to the
+        // app always shows a clean calculator. Keep the archive for a short grace period
+        // so an external share target can finish reading it, then erase it in the
+        // background task.
+        hardLock(preservingActiveShare: false, delayedShareToCleanup: activeShare)
+        if let activeShare = activeShare {
+            scheduleDeferredShareCleanup(activeShare)
+        }
     }
 
     @objc private func handleProtectedDataUnavailable() {
@@ -429,9 +446,16 @@ final class AppModel: NSObject, ObservableObject {
     /// The vault master key is dropped only after camera saves/imports have drained, so a
     /// recording in progress is safely encrypted rather than lost. When
     /// `preservingActiveShare` is true, the finished export archive is retained only until
-    /// the system share sheet completes and calls `finishShare(_:)`.
-    private func hardLock(preservingActiveShare: Bool = false) {
-        let keepActiveShare = preservingActiveShare && hasActiveShareSheet
+    /// the system share sheet completes and calls `finishShare(_:)`. When
+    /// `delayedShareToCleanup` is supplied (backgrounding with an active share sheet), the
+    /// sheet is dismissed immediately and only that export session is erased later by the
+    /// scheduled background cleanup.
+    private func hardLock(
+        preservingActiveShare: Bool = false,
+        delayedShareToCleanup: ExportShareRequest? = nil
+    ) {
+        let keepActiveShare = preservingActiveShare && hasActiveShareSheet && delayedShareToCleanup == nil
+        let deferExporterCleanup = delayedShareToCleanup != nil
         SystemUIGuard.shared.cancelAll()
         unlockSessionID = UUID()
         activeFaceIDRequestID = nil
@@ -445,8 +469,10 @@ final class AppModel: NSObject, ObservableObject {
         alert = nil
         if !keepActiveShare {
             shareRequest = nil
-            exporter.cancelAndCleanup()
             exportProgress = nil
+            if !deferExporterCleanup {
+                exporter.cancelAndCleanup()
+            }
         }
         categoryFocusRequest = nil
         importProgress = nil
@@ -460,7 +486,7 @@ final class AppModel: NSObject, ObservableObject {
         calculatorResetID = UUID()
 
         guard cameraBusy else {
-            finishHardLockCleanup(preservingActiveShare: keepActiveShare)
+            finishHardLockCleanup(preservingActiveShare: keepActiveShare, skipExporterCleanup: deferExporterCleanup)
             return
         }
 
@@ -474,20 +500,37 @@ final class AppModel: NSObject, ObservableObject {
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                 }
                 guard let self = self, self.vaultEpoch == lockEpoch else { return }
-                self.finishHardLockCleanup(preservingActiveShare: keepActiveShare)
+                self.finishHardLockCleanup(preservingActiveShare: keepActiveShare, skipExporterCleanup: deferExporterCleanup)
             }
         }
     }
 
-    private func finishHardLockCleanup(preservingActiveShare: Bool = false) {
+    private func finishHardLockCleanup(preservingActiveShare: Bool = false, skipExporterCleanup: Bool = false) {
         repository.lock()
         SecureFileStore.removeContents(of: paths.viewerTempDirectory)
         SecureFileStore.removeContents(of: paths.stagingDirectory)
-        if !preservingActiveShare {
+        if !preservingActiveShare && !skipExporterCleanup {
             exporter.cancelAndCleanup()
             exporter.cleanupIdleTempDirectories()
         }
         repository.cleanupTransientDirectories()
+    }
+
+    private func scheduleDeferredShareCleanup(_ share: ExportShareRequest) {
+        let cleanup = DeferredShareCleanup { [weak self] immediate, completion in
+            guard let self = self else {
+                completion()
+                return
+            }
+            self.deferredShares.removeValue(forKey: share.id)
+            if immediate {
+                self.exporter.cleanupSynchronously(share: share)
+                completion()
+            } else {
+                self.exporter.cleanup(share: share, completion: completion)
+            }
+        }
+        cleanup.start()
     }
 
     // MARK: - Camera
@@ -678,11 +721,14 @@ final class AppModel: NSObject, ObservableObject {
 
     /// Called both by the share sheet completion handler and when the sheet disappears.
     /// Idempotent: removes the whole export session (archive included) and clears the request.
+    /// If backgrounding already scheduled a deferred cleanup for this session, leave the
+    /// archive in place for that grace period instead of deleting it early.
     func finishShare(_ request: ExportShareRequest) {
-        exporter.cleanup(share: request)
         if shareRequest?.id == request.id {
             shareRequest = nil
         }
+        guard deferredShares[request.id] == nil else { return }
+        exporter.cleanup(share: request)
     }
 
     // MARK: - Photo library import
@@ -973,6 +1019,68 @@ final class AppModel: NSObject, ObservableObject {
                     self.alert = AppAlert(title: title, message: parts.joined(separator: "\n\n"))
                 }
             }
+        }
+    }
+}
+
+/// Runs a one-shot cleanup after a short grace period while keeping a background task
+/// alive until the session directory is actually deleted. The expiration handler performs
+/// a synchronous cleanup and ends the task immediately if iOS needs the app to suspend
+/// sooner; both paths are idempotent.
+private final class DeferredShareCleanup {
+    private let lock = NSLock()
+    private var cleanupStarted = false
+    private var taskEnded = false
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private let cleanup: (_ immediate: Bool, _ completion: @escaping () -> Void) -> Void
+
+    init(cleanup: @escaping (_ immediate: Bool, _ completion: @escaping () -> Void) -> Void) {
+        self.cleanup = cleanup
+    }
+
+    func start() {
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "VaultShareCleanup") { [self] in
+            runCleanup(immediate: true)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [self] in
+            runCleanup(immediate: false)
+        }
+    }
+
+    private func runCleanup(immediate: Bool) {
+        lock.lock()
+        let alreadyStarted = cleanupStarted
+        if alreadyStarted && !immediate {
+            lock.unlock()
+            return
+        }
+        cleanupStarted = true
+        lock.unlock()
+
+        if immediate {
+            // Expiration path: delete synchronously so the task can end before suspension.
+            cleanup(true) { [weak self] in
+                self?.endTask()
+            }
+        } else {
+            cleanup(false) { [weak self] in
+                self?.endTask()
+            }
+        }
+    }
+
+    private func endTask() {
+        lock.lock()
+        if taskEnded {
+            lock.unlock()
+            return
+        }
+        taskEnded = true
+        let task = backgroundTask
+        backgroundTask = .invalid
+        lock.unlock()
+        if task != .invalid {
+            UIApplication.shared.endBackgroundTask(task)
         }
     }
 }

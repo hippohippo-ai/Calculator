@@ -270,23 +270,51 @@ final class ArchiveExporter {
     }
 
     /// Deletes an export session (archive + staging) after the share sheet is dismissed.
-    func cleanup(share: ExportShareRequest) {
+    /// `completion` runs on the main queue after the session directory is actually gone.
+    func cleanup(share: ExportShareRequest, completion: (() -> Void)? = nil) {
         let sessionDir = share.sessionDirectory
-        guard VaultPaths.isInside(sessionDir, directory: baseTemp) else { return }
+        guard VaultPaths.isInside(sessionDir, directory: baseTemp) else {
+            if let completion = completion {
+                DispatchQueue.main.async(execute: completion)
+            }
+            return
+        }
         workerQueue.async {
             try? FileManager.default.removeItem(at: sessionDir)
+            if let completion = completion {
+                DispatchQueue.main.async(execute: completion)
+            }
         }
     }
 
-    /// Best-effort cleanup of leftover idle sessions (called on lock/unlock).
-    func cleanupIdleTempDirectories() {
+    /// Synchronous variant for a background-task expiration handler, where the app may be
+    /// suspended as soon as the handler returns. The session belongs to a finished export,
+    /// so deleting it directly avoids blocking on the export queue if a new export started.
+    func cleanupSynchronously(share: ExportShareRequest) {
+        let sessionDir = share.sessionDirectory
+        guard VaultPaths.isInside(sessionDir, directory: baseTemp) else { return }
+        try? FileManager.default.removeItem(at: sessionDir)
+    }
+
+    /// Best-effort cleanup of leftover idle sessions (called on lock/unlock). Sessions in
+    /// `excludedDirectories` are kept for their pending deferred share cleanup.
+    func cleanupIdleTempDirectories(excluding excludedDirectories: Set<URL> = []) {
         stateLock.lock()
         let exporting = isExporting
         stateLock.unlock()
         guard !exporting else { return }
         let base = baseTemp
+        let excludedPaths = Set(excludedDirectories.map { $0.standardizedFileURL.path })
         workerQueue.async {
-            SecureFileStore.removeContents(of: base)
+            let fm = FileManager.default
+            guard let children = try? fm.contentsOfDirectory(
+                at: base,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) else { return }
+            for child in children where !excludedPaths.contains(child.standardizedFileURL.path) {
+                try? fm.removeItem(at: child)
+            }
         }
     }
 
