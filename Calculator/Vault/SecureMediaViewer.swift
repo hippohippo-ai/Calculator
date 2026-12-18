@@ -345,7 +345,15 @@ private struct SingleMediaPageView: View {
                     repository.removeViewerFile(at: url)
                     return
                 }
-                preparedVideoURL = url
+                let playbackURL = await progressivePlaybackURL(for: url)
+                if playbackURL != url {
+                    repository.removeViewerFile(at: url)
+                }
+                guard !Task.isCancelled else {
+                    repository.removeViewerFile(at: playbackURL)
+                    return
+                }
+                preparedVideoURL = playbackURL
             } catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -353,6 +361,35 @@ private struct SingleMediaPageView: View {
             isLoading = false
         case .document:
             isLoading = false
+        }
+    }
+
+    /// Older app builds wrote fragmented MP4 recordings (`movieFragmentInterval`) that
+    /// local `AVPlayer` can reject. When a decrypted video contains fragments, remux it
+    /// into a standard progressive MP4 under the same protected viewer temp directory.
+    /// If the asset cannot be read or exported, keep playing the original temporary file.
+    private func progressivePlaybackURL(for url: URL) async -> URL {
+        let asset = AVURLAsset(url: url)
+        let containsFragments = (try? await asset.load(.containsFragments)) ?? false
+        // Legacy short clips may end before the first fragment, leaving only the `mvex`
+        // marker (`canContainFragments`) without any `moof` box.
+        let canContainFragments = (try? await asset.load(.canContainFragments)) ?? false
+        guard containsFragments || canContainFragments else { return url }
+        let outputURL = url.deletingLastPathComponent()
+            .appendingPathComponent("progressive-\(UUID().uuidString).mp4")
+        guard let session = AVAssetExportSession(
+            asset: asset,
+            presetName: AVAssetExportPresetPassthrough
+        ) else {
+            return url
+        }
+        do {
+            try await session.export(to: outputURL, as: .mp4)
+            try? SecureFileStore.setCompleteProtection(at: outputURL)
+            return outputURL
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            return url
         }
     }
 

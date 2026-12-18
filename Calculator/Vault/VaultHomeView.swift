@@ -265,8 +265,8 @@ struct VaultHomeView: View {
                 .padding(.top, 1)
             Text(
                 openedFolder == nil
-                    ? "在此页面向左滑动可进入纯黑隐蔽相机：点击屏幕或按音量下键拍照，长按录像、松手停止；相机内横向滑动或双指双击退出并锁定回计算器。向右滑动可返回计算器。"
-                    : "所有文件均以 AES-GCM 加密保存在应用沙盒的受保护目录中。"
+                    ? "在此页面向左滑动可进入纯黑隐蔽相机：点击屏幕或按音量下键拍照，长按录像、松手停止；相机内横向滑动或双指双击退出并锁定回计算器。向右滑动可返回计算器。右上角齿轮可进入设置。"
+                    : "所有文件均以 AES-GCM 加密保存在应用沙盒的受保护目录中。右上角齿轮可进入设置。"
             )
             .font(.system(size: 11))
             .foregroundColor(AppTheme.tertiaryLabel)
@@ -349,6 +349,14 @@ struct VaultHomeView: View {
 
                 sortMenu
 
+                headerIconButton(
+                    systemName: "gearshape.fill",
+                    label: "设置",
+                    tint: AppTheme.accent
+                ) {
+                    activeSheet = .settings
+                }
+
                 Button {
                     beginSelection()
                 } label: {
@@ -366,11 +374,11 @@ struct VaultHomeView: View {
         }
     }
 
-    private func headerIconButton(systemName: String, label: String, action: @escaping () -> Void) -> some View {
+    private func headerIconButton(systemName: String, label: String, tint: Color = AppTheme.label, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(AppTheme.label)
+                .foregroundColor(tint)
                 .frame(width: 34, height: 34)
                 .background(AppTheme.card)
                 .clipShape(Circle())

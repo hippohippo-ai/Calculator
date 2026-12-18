@@ -321,6 +321,10 @@ final class AppModel: NSObject, ObservableObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
+            // A camera drain from a previous exit may still be finishing or encrypting.
+            // It triggers recovery itself in completeCameraDrain once it is fully idle,
+            // so recovery never imports a file that is still being written.
+            guard !self.cameraService.isBusy else { return }
             self.repository.recoverPendingWorkingFiles()
         }
     }
@@ -740,6 +744,11 @@ final class AppModel: NSObject, ObservableObject {
         endCameraDrainBackgroundTask()
         if cameraDrain?.id == drainID {
             cameraDrain = nil
+        }
+        // If the user unlocked while the previous camera drain was still running, recover
+        // any raw camera files left by an import failure now that the camera is idle.
+        if screen == .vault, !cameraService.isBusy {
+            repository.recoverPendingWorkingFiles()
         }
         terminateProcessIfRequested()
     }

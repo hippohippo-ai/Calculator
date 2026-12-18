@@ -70,10 +70,11 @@ final class LensRecorder {
 
         let writer: AVAssetWriter
         do {
+            // Write a standard progressive MP4. Fragmented MP4s (movieFragmentInterval)
+            // can be rejected or left unplayable by local AVPlayer, especially for short
+            // clips that end before the first fragment boundary. Background/lock drains
+            // always stop and finish the writer, so a normal MP4 is the safe default.
             writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-            // Write a fragment index every 10 seconds so a long recording interrupted by a
-            // power loss or force-quit leaves a recoverable, playable MP4.
-            writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
         } catch {
             try? fm.removeItem(at: outputURL)
             throw CameraError.writeFailed(error.localizedDescription)
