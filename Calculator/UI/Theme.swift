@@ -57,33 +57,3 @@ struct IconBadge: View {
             .clipShape(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous))
     }
 }
-
-/// Text-only capsule button used for quick actions on the vault screen.
-struct QuickActionChip: View {
-    let title: String
-    let systemImage: String
-    var tint: Color = AppTheme.accent
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(tint)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(tint.opacity(0.14))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(tint.opacity(0.25), lineWidth: 0.5)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-}

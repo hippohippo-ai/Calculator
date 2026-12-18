@@ -27,6 +27,13 @@ enum VaultFormat {
         return formatter
     }()
 
+    private static let compactDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
     static func fileSize(_ bytes: Int64) -> String {
         byteFormatter.string(fromByteCount: max(bytes, 0))
     }
@@ -37,6 +44,10 @@ enum VaultFormat {
 
     static func shortDate(_ date: Date) -> String {
         shortDateFormatter.string(from: date)
+    }
+
+    static func compactDate(_ date: Date) -> String {
+        compactDateFormatter.string(from: date)
     }
 
     static func duration(_ seconds: Double) -> String? {
@@ -175,39 +186,27 @@ struct DefaultPasswordBanner: View {
     let onTap: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(AppTheme.warning)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("仍在使用默认密码 000000")
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
                     .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(AppTheme.warning)
+                Text("仍在使用默认密码 000000")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(AppTheme.label)
-                Text("任何人输入 000000 并按 = 即可进入图库。请尽快在设置中修改图库解锁密码（可混合数字与运算符）。")
-                    .font(.system(size: 12))
-                    .foregroundColor(AppTheme.secondaryLabel)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 6)
-            Button(action: onTap) {
-                Text("去修改")
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text("修改")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(AppTheme.warning)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(AppTheme.warning.opacity(0.16))
-                    .clipShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(AppTheme.warning.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .padding(12)
-        .background(AppTheme.warning.opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(AppTheme.warning.opacity(0.35), lineWidth: 0.8)
-        )
+        .buttonStyle(.plain)
+        .accessibilityLabel("仍在使用默认密码 000000，点击修改")
     }
 }
 
@@ -219,64 +218,53 @@ struct VaultEmptyStateView: View {
     let onCreateFolder: () -> Void
 
     var body: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(AppTheme.accent.opacity(0.12))
-                    .frame(width: 78, height: 78)
-                Image(systemName: category.placeholderIcon)
-                    .font(.system(size: 30, weight: .medium))
-                    .foregroundColor(AppTheme.accent)
-            }
-            Text(isInsideFolder ? "这个文件夹还是空的" : "还没有\(category.title)")
-                .font(.system(size: 17, weight: .semibold))
+        VStack(spacing: 12) {
+            Image(systemName: category.placeholderIcon)
+                .font(.system(size: 24, weight: .regular))
+                .foregroundColor(AppTheme.tertiaryLabel)
+                .frame(width: 60, height: 60)
+                .background(AppTheme.card)
+                .clipShape(Circle())
+            Text(isInsideFolder ? "空文件夹" : "暂无\(category.title)")
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(AppTheme.label)
-            Text("可从系统相册或“文件”导入，所有内容都会加密保存在本机图库中。")
-                .font(.system(size: 13))
-                .foregroundColor(AppTheme.secondaryLabel)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12)
-            HStack(spacing: 10) {
-                Button(action: onImportPhotos) {
-                    Label("从相册导入", systemImage: "photo.on.rectangle")
+            HStack(spacing: 8) {
+                Menu {
+                    Button(action: onImportPhotos) {
+                        Label("从相册导入", systemImage: "photo.on.rectangle")
+                    }
+                    Button(action: onImportFiles) {
+                        Label("从文件导入", systemImage: "doc.badge.plus")
+                    }
+                } label: {
+                    Text("导入")
                         .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(AppTheme.accent)
                         .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(AppTheme.accent)
                         .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
 
-                Button(action: onImportFiles) {
-                    Label("从文件导入", systemImage: "doc.badge.plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(AppTheme.accent.opacity(0.15))
-                        .foregroundColor(AppTheme.accent)
-                        .clipShape(Capsule())
+                if !isInsideFolder {
+                    Button(action: onCreateFolder) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(AppTheme.secondaryLabel)
+                            .frame(width: 36, height: 36)
+                            .background(AppTheme.card)
+                            .clipShape(Circle())
+                            .frame(width: 42, height: 42)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建文件夹")
                 }
-                .buttonStyle(.plain)
             }
             .padding(.top, 2)
-
-            if !isInsideFolder {
-                Button(action: onCreateFolder) {
-                    Label("新建文件夹", systemImage: "folder.badge.plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(AppTheme.secondaryLabel)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.elevated)
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 34)
+        .padding(.vertical, 36)
         .padding(.horizontal, 16)
     }
 }
@@ -286,24 +274,18 @@ struct VaultEmptyStateView: View {
 struct VaultSectionHeader: View {
     let title: String
     var count: Int?
-    var trailingText: String?
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(spacing: 5) {
             Text(title)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(AppTheme.secondaryLabel)
             if let count = count {
                 Text("\(count)")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundColor(AppTheme.tertiaryLabel)
             }
-            Spacer(minLength: 8)
-            if let trailingText = trailingText {
-                Text(trailingText)
-                    .font(.system(size: 11))
-                    .foregroundColor(AppTheme.tertiaryLabel)
-            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 2)
     }

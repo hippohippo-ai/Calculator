@@ -20,6 +20,8 @@ struct VaultHomeView: View {
     @State private var activeSheet: VaultSheet?
     @State private var pendingExportStart: ExportStartRequest?
     @State private var searchText = ""
+    @State private var isSearchActive = false
+    @FocusState private var isSearchFocused: Bool
     @State private var showFileImporter = false
     @State private var photoModal: PhotoModal?
     @State private var quickActionsFrame: CGRect = .zero
@@ -37,19 +39,20 @@ struct VaultHomeView: View {
                     .padding(.top, 6)
                     .padding(.bottom, 8)
 
+                // Keep the search field outside the scroll view so it stays visible and
+                // focusable even when the list is scrolled down.
+                if isSearchActive || !searchText.isEmpty {
+                    searchBar
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         if appModel.isDefaultGalleryPassword {
                             DefaultPasswordBanner {
                                 activeSheet = .settings
                             }
-                        }
-
-                        // Keep an active search filter visible in selection mode so the user
-                        // can always see and clear it; hiding it would silently filter
-                        // "select all" with no visible reason.
-                        if !searchText.isEmpty || (!isSelecting && (!visibleItems.isEmpty || !visibleFoldersForSelection.isEmpty)) {
-                            searchBar
                         }
 
                         if openedFolder == nil {
@@ -64,6 +67,7 @@ struct VaultHomeView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 24)
                 }
+                .scrollDismissesKeyboard(.interactively)
 
                 bottomArea
             }
@@ -106,7 +110,7 @@ struct VaultHomeView: View {
             guard let request = request else { return }
             currentCategory = request.category
             openedFolderID = nil
-            searchText = ""
+            closeSearch()
             endSelection()
         }
         .onChange(of: repository.folders) { _, folders in
@@ -196,54 +200,77 @@ struct VaultHomeView: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(AppTheme.tertiaryLabel)
-            TextField("搜索文件名或镜头标识", text: $searchText)
-                .font(.system(size: 14))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                // Keep the active filter visible but read-only while selecting so hidden
-                // selected items can never be toggled by an edited keyword.
-                .disabled(isSelecting)
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(AppTheme.tertiaryLabel)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(AppTheme.tertiaryLabel)
+                TextField("搜索", text: $searchText)
+                    .font(.system(size: 14))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isSearchFocused)
+                    .submitLabel(.search)
+                    // Keep the active filter visible but read-only while selecting so hidden
+                    // selected items can never be toggled by an edited keyword.
+                    .disabled(isSelecting)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(AppTheme.tertiaryLabel)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(AppTheme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            if !isSelecting {
+                Button("取消") {
+                    closeSearch()
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(AppTheme.accent)
                 .buttonStyle(.plain)
-                .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(AppTheme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onAppear {
+            if isSearchActive {
+                isSearchFocused = true
+            }
+        }
     }
 
     private var searchEmptyState: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 26, weight: .regular))
+                .font(.system(size: 22, weight: .regular))
                 .foregroundColor(AppTheme.tertiaryLabel)
-            Text("没有匹配的文件")
-                .font(.system(size: 14, weight: .semibold))
+            Text("无匹配结果")
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(AppTheme.secondaryLabel)
-            Text("试试其他关键词，或清除搜索。")
-                .font(.system(size: 12))
-                .foregroundColor(AppTheme.tertiaryLabel)
+            Button("清除搜索") {
+                searchText = ""
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(AppTheme.accent)
+            .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .cardStyle(padding: 0)
+        .padding(.vertical, 32)
     }
 
-    private var totalInCategory: Int {
-        repository.items.reduce(0) { $0 + ($1.category == currentCategory ? 1 : 0) }
+    private var hasContent: Bool {
+        if openedFolder != nil {
+            return !folderItems.isEmpty
+        }
+        return !(categoryFolders.isEmpty && rootLooseItems.isEmpty)
     }
 
     private var headerTitle: String {
@@ -252,54 +279,44 @@ struct VaultHomeView: View {
 
     private var headerSubtitle: String {
         if openedFolder != nil {
-            return "\(currentCategory.title) · \(filteredFolderItems.count) 个项目"
+            return "\(currentCategory.title) · \(filteredFolderItems.count) 项"
         }
-        return "\(currentCategory.englishTitle) · 加密图库 · \(totalInCategory) 项"
+        return "\(filteredCategoryFolders.count + filteredRootLooseItems.count) 项"
     }
 
+    @ViewBuilder
     private var hintFooter: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: openedFolder == nil ? "hand.draw.fill" : "lock.shield.fill")
-                .font(.system(size: 12))
+        if openedFolder == nil, !isSelecting {
+            Text("左滑相机 · 右滑锁定")
+                .font(.system(size: 11, weight: .medium))
                 .foregroundColor(AppTheme.tertiaryLabel)
-                .padding(.top, 1)
-            Text(
-                openedFolder == nil
-                    ? "在此页面向左滑动可进入纯黑隐蔽相机：点击屏幕或按音量下键拍照，长按录像、松手停止；相机内横向滑动或双指双击退出并锁定回计算器。向右滑动可返回计算器。右上角齿轮可进入设置。"
-                    : "所有文件均以 AES-GCM 加密保存在应用沙盒的受保护目录中。右上角齿轮可进入设置。"
-            )
-            .font(.system(size: 11))
-            .foregroundColor(AppTheme.tertiaryLabel)
-            .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
         }
-        .padding(.top, 2)
-        .padding(.horizontal, 2)
     }
 
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             if openedFolder != nil {
                 Button {
                     openedFolderID = nil
-                    searchText = ""
+                    closeSearch()
                     endSelection()
                 } label: {
                     HStack(spacing: 2) {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                         Text("图库")
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .foregroundColor(AppTheme.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
-                    .background(AppTheme.accent.opacity(0.13))
-                    .clipShape(Capsule())
+                    .frame(height: 42)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("返回图库")
+                .padding(.trailing, 2)
             }
 
             VStack(alignment: .leading, spacing: 1) {
@@ -320,75 +337,83 @@ struct VaultHomeView: View {
                 Button(allVisibleSelected ? "取消全选" : "全选") {
                     selectAllVisible()
                 }
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(AppTheme.accent)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(AppTheme.accent.opacity(0.13))
-                .clipShape(Capsule())
                 .buttonStyle(.plain)
                 .disabled(visibleItems.isEmpty && visibleFoldersForSelection.isEmpty)
+                .padding(.horizontal, 4)
 
                 Button("完成") {
                     endSelection()
                 }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(AppTheme.accent)
-                .clipShape(Capsule())
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(AppTheme.accent)
                 .buttonStyle(.plain)
+                .padding(.horizontal, 4)
             } else {
-                headerIconButton(
-                    systemName: displayMode == .grid ? "list.bullet" : "square.grid.2x2",
-                    label: displayMode == .grid ? "切换为列表" : "切换为网格"
-                ) {
-                    displayModeRaw = (displayMode == .grid ? VaultDisplayMode.list : VaultDisplayMode.grid).rawValue
+                if hasContent {
+                    headerIconButton(
+                        systemName: "magnifyingglass",
+                        label: "搜索",
+                        tint: isSearchActive ? AppTheme.accent : AppTheme.secondaryLabel
+                    ) {
+                        toggleSearch()
+                    }
+
+                    layoutSortMenu
                 }
 
-                sortMenu
-
-                headerIconButton(
-                    systemName: "gearshape.fill",
-                    label: "设置",
-                    tint: AppTheme.accent
-                ) {
-                    activeSheet = .settings
+                if openedFolder == nil {
+                    headerIconButton(
+                        systemName: "gearshape.fill",
+                        label: "设置",
+                        tint: AppTheme.accent
+                    ) {
+                        activeSheet = .settings
+                    }
                 }
 
-                Button {
-                    beginSelection()
-                } label: {
-                    Text("选择")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(AppTheme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(AppTheme.accent.opacity(0.13))
-                        .clipShape(Capsule())
+                if hasContent {
+                    Button {
+                        beginSelection()
+                    } label: {
+                        Text("选择")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(AppTheme.accent)
+                            .frame(height: 42)
+                            .padding(.horizontal, 4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .disabled(visibleItems.isEmpty && visibleFoldersForSelection.isEmpty)
             }
         }
     }
 
-    private func headerIconButton(systemName: String, label: String, tint: Color = AppTheme.label, action: @escaping () -> Void) -> some View {
+    private func headerIconButton(systemName: String, label: String, tint: Color = AppTheme.secondaryLabel, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundColor(tint)
-                .frame(width: 34, height: 34)
-                .background(AppTheme.card)
-                .clipShape(Circle())
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 
-    private var sortMenu: some View {
+    private var layoutSortMenu: some View {
         Menu {
+            Picker(
+                "显示方式",
+                selection: Binding(
+                    get: { displayMode },
+                    set: { displayModeRaw = $0.rawValue }
+                )
+            ) {
+                Label("网格", systemImage: "square.grid.2x2").tag(VaultDisplayMode.grid)
+                Label("列表", systemImage: "list.bullet").tag(VaultDisplayMode.list)
+            }
             Picker(
                 "排序方式",
                 selection: Binding(
@@ -401,64 +426,121 @@ struct VaultHomeView: View {
                 }
             }
         } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(AppTheme.label)
-                .frame(width: 34, height: 34)
-                .background(AppTheme.card)
-                .clipShape(Circle())
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundColor(AppTheme.secondaryLabel)
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel("排序方式")
+        .accessibilityLabel("显示与排序")
+    }
+
+    private func toggleSearch() {
+        if isSearchActive {
+            isSearchFocused = true
+        } else {
+            isSearchActive = true
+        }
+    }
+
+    private func closeSearch() {
+        searchText = ""
+        isSearchActive = false
+        isSearchFocused = false
     }
 
     private var quickActionsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 8) {
             HStack(spacing: 8) {
-                QuickActionChip(title: "新建文件夹", systemImage: "folder.badge.plus") {
+                utilityIconButton(systemName: "folder.badge.plus", label: "新建文件夹") {
                     activeSheet = .folderEditor(.create(category: currentCategory))
                 }
-                QuickActionChip(
-                    title: repository.trashedItems.isEmpty ? "最近删除" : "最近删除（\(repository.trashedItems.count)）",
-                    systemImage: "trash",
+                Menu {
+                    Button {
+                        activeSheet = .photoPicker
+                    } label: {
+                        Label("从相册导入", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("从文件导入", systemImage: "doc.badge.plus")
+                    }
+                } label: {
+                    utilityIconLabel(systemName: "plus", badge: nil, tint: AppTheme.accent)
+                }
+                .accessibilityLabel("导入")
+                utilityIconButton(
+                    systemName: "trash",
+                    label: "最近删除",
+                    badge: repository.trashedItems.isEmpty ? nil : repository.trashedItems.count,
                     tint: repository.trashedItems.isEmpty ? AppTheme.secondaryLabel : AppTheme.orange
                 ) {
                     activeSheet = .trash
                 }
-                QuickActionChip(title: "相册导入", systemImage: "photo.on.rectangle") {
-                    activeSheet = .photoPicker
-                }
-                QuickActionChip(title: "文件导入", systemImage: "doc.badge.plus") {
-                    showFileImporter = true
-                }
-                QuickActionChip(title: "设置", systemImage: "gearshape.fill", tint: AppTheme.secondaryLabel) {
-                    activeSheet = .settings
-                }
-                QuickActionChip(title: "锁定", systemImage: "lock.fill", tint: AppTheme.orange) {
-                    appModel.lockVaultNow()
-                }
             }
-            .padding(.vertical, 2)
-            .padding(.horizontal, 1)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: QuickActionsFramePreferenceKey.self,
+                        value: proxy.frame(in: .global)
+                    )
+                }
+            )
+            Spacer(minLength: 0)
+            utilityIconButton(systemName: "lock.fill", label: "锁定", tint: AppTheme.orange) {
+                appModel.lockVaultNow()
+            }
         }
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: QuickActionsFramePreferenceKey.self,
-                    value: proxy.frame(in: .global)
-                )
+    }
+
+    private func utilityIconButton(
+        systemName: String,
+        label: String,
+        badge: Int? = nil,
+        tint: Color = AppTheme.secondaryLabel,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            utilityIconLabel(systemName: systemName, badge: badge, tint: tint)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private func utilityIconLabel(systemName: String, badge: Int?, tint: Color) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(tint)
+            .frame(width: 36, height: 36)
+            .background(AppTheme.card)
+            .clipShape(Circle())
+            .overlay(alignment: .topTrailing) {
+                if let badge = badge, badge > 0 {
+                    Text(badge > 99 ? "99+" : "\(badge)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 15, minHeight: 15)
+                        .background(AppTheme.orange)
+                        .clipShape(Capsule())
+                        .offset(x: 3, y: -3)
+                }
             }
-        )
+            .frame(width: 42, height: 42)
+            .contentShape(Rectangle())
     }
 
     // MARK: - Root & folder content
 
     @ViewBuilder
     private var rootContent: some View {
-        if !isSelecting {
+        let isEmpty = categoryFolders.isEmpty && rootLooseItems.isEmpty
+        if !isSelecting, !isEmpty {
             quickActionsRow
         }
 
-        if categoryFolders.isEmpty, rootLooseItems.isEmpty {
+        if isEmpty {
             VaultEmptyStateView(
                 category: currentCategory,
                 isInsideFolder: false,
@@ -466,35 +548,22 @@ struct VaultHomeView: View {
                 onImportFiles: { showFileImporter = true },
                 onCreateFolder: { activeSheet = .folderEditor(.create(category: currentCategory)) }
             )
-            .cardStyle(padding: 0)
         } else if filteredCategoryFolders.isEmpty, filteredRootLooseItems.isEmpty {
             searchEmptyState
         } else {
             if !filteredCategoryFolders.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     VaultSectionHeader(title: "文件夹", count: filteredCategoryFolders.count)
                     foldersView(filteredCategoryFolders)
                 }
             }
 
-            if !filteredRootLooseItems.isEmpty
-                || categoryFolders.isEmpty
-                || searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    VaultSectionHeader(
-                        title: "默认文件夹",
-                        count: filteredRootLooseItems.count,
-                        trailingText: filteredRootLooseItems.isEmpty ? nil : "散落文件"
-                    )
-                    if filteredRootLooseItems.isEmpty {
-                        Text("默认文件夹中暂无散落文件。拍摄的照片和视频会直接加密保存在这里。")
-                            .font(.system(size: 12))
-                            .foregroundColor(AppTheme.tertiaryLabel)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 4)
-                    } else {
-                        itemsView(filteredRootLooseItems)
+            if !filteredRootLooseItems.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !filteredCategoryFolders.isEmpty {
+                        VaultSectionHeader(title: "文件", count: filteredRootLooseItems.count)
                     }
+                    itemsView(filteredRootLooseItems)
                 }
             }
         }
@@ -502,7 +571,7 @@ struct VaultHomeView: View {
 
     @ViewBuilder
     private var folderContent: some View {
-        if !isSelecting {
+        if !isSelecting, !folderItems.isEmpty {
             quickActionsRow
         }
 
@@ -514,18 +583,10 @@ struct VaultHomeView: View {
                 onImportFiles: { showFileImporter = true },
                 onCreateFolder: {}
             )
-            .cardStyle(padding: 0)
         } else if filteredFolderItems.isEmpty {
             searchEmptyState
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                VaultSectionHeader(
-                    title: "文件",
-                    count: filteredFolderItems.count,
-                    trailingText: displayMode == .grid ? "网格" : "列表"
-                )
-                itemsView(filteredFolderItems)
-            }
+            itemsView(filteredFolderItems)
         }
     }
 
@@ -605,7 +666,7 @@ struct VaultHomeView: View {
                     .foregroundColor(AppTheme.label)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.shortDate(item.createdAt))")
+                Text("\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.compactDate(item.createdAt))")
                     .font(.system(size: 10))
                     .foregroundColor(AppTheme.secondaryLabel)
                     .lineLimit(1)
@@ -676,25 +737,7 @@ struct VaultHomeView: View {
     }
 
     private func listSubtitle(for item: VaultItem) -> String {
-        var parts: [String] = [VaultFormat.fileSize(item.fileSize)]
-        switch item.source {
-        case .camera:
-            parts.append("隐蔽相机")
-        case .photoLibrary:
-            parts.append("相册导入")
-        case .fileImport:
-            parts.append("文件导入")
-        }
-        if item.isEdited {
-            parts.append("已编辑")
-        } else if item.isLivePhoto {
-            parts.append("实况")
-        }
-        if let lensTag = item.lensTag, !lensTag.isEmpty {
-            parts.append(lensTag)
-        }
-        parts.append(VaultFormat.shortDate(item.createdAt))
-        return parts.joined(separator: " · ")
+        "\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.compactDate(item.createdAt))"
     }
 
     @ViewBuilder
@@ -776,27 +819,27 @@ struct VaultHomeView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: "folder.fill")
-                        .font(.system(size: 26, weight: .semibold))
+                        .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(AppTheme.orange)
                     Spacer(minLength: 0)
                     Color.clear
                         .frame(width: 28, height: 28)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(folder.name)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(AppTheme.label)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("\(repository.itemCount(inFolder: folder.id)) 个项目 · \(VaultFormat.shortDate(folder.createdAt))")
+                    Text("\(repository.itemCount(inFolder: folder.id)) 项")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                         .lineLimit(1)
                 }
             }
             .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
             .background(AppTheme.card)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -837,18 +880,18 @@ struct VaultHomeView: View {
         return HStack(spacing: 6) {
             HStack(spacing: 12) {
                 Image(systemName: "folder.fill")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(AppTheme.orange)
-                    .frame(width: 42, height: 42)
+                    .frame(width: 40, height: 40)
                     .background(AppTheme.orange.opacity(0.14))
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(folder.name)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(AppTheme.label)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("\(repository.itemCount(inFolder: folder.id)) 个项目 · \(VaultFormat.shortDate(folder.createdAt))")
+                    Text("\(repository.itemCount(inFolder: folder.id)) 项")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                         .lineLimit(1)
@@ -894,7 +937,7 @@ struct VaultHomeView: View {
     private func folderMenu(_ folder: VaultFolder) -> some View {
         Button {
             openedFolderID = folder.id
-            searchText = ""
+            closeSearch()
             endSelection()
         } label: {
             Label("打开文件夹", systemImage: "folder")
@@ -926,44 +969,36 @@ struct VaultHomeView: View {
             AppTheme.background
                 .ignoresSafeArea(edges: .bottom)
         )
-        .overlay(
-            Rectangle()
-                .fill(AppTheme.separator.opacity(0.35))
-                .frame(height: 0.5),
-            alignment: .top
-        )
     }
 
     private var bottomTabBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             ForEach(VaultCategory.allCases) { category in
                 let selected = category == currentCategory
                 Button {
                     switchCategory(category)
                 } label: {
-                    VStack(spacing: 3) {
+                    HStack(spacing: 5) {
                         Image(systemName: category.systemImage)
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                         Text(category.title)
                             .font(.system(size: 12, weight: .semibold))
-                        Text(category.englishTitle)
-                            .font(.system(size: 9, weight: .medium))
                     }
                     .foregroundColor(selected ? AppTheme.accent : AppTheme.secondaryLabel)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(selected ? AppTheme.accent.opacity(0.10) : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.vertical, 9)
+                    .background(selected ? AppTheme.accent.opacity(0.12) : Color.clear)
+                    .clipShape(Capsule())
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(category.title) (\(category.englishTitle))")
+                .accessibilityLabel(category.title)
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
-        .padding(.bottom, 2)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 
     private var selectionActionBar: some View {
@@ -1061,13 +1096,7 @@ struct VaultHomeView: View {
     }
 
     private var selectionSummary: String {
-        if selectedFolderIDs.isEmpty {
-            return "已选 \(selectedItemIDs.count) 个文件"
-        }
-        if selectedItemIDs.isEmpty {
-            return "已选 \(selectedFolderIDs.count) 个文件夹"
-        }
-        return "已选 \(selectedItemIDs.count) 文件、\(selectedFolderIDs.count) 文件夹"
+        "已选 \(selectedItemIDs.count + selectedFolderIDs.count) 项"
     }
 
     private var allVisibleSelected: Bool {
@@ -1123,14 +1152,14 @@ struct VaultHomeView: View {
         if category == currentCategory {
             if openedFolderID != nil {
                 openedFolderID = nil
-                searchText = ""
+                closeSearch()
                 endSelection()
             }
             return
         }
         currentCategory = category
         openedFolderID = nil
-        searchText = ""
+        closeSearch()
         endSelection()
     }
 
@@ -1159,7 +1188,7 @@ struct VaultHomeView: View {
             toggleFolderSelection(folder)
         } else {
             openedFolderID = folder.id
-            searchText = ""
+            closeSearch()
         }
     }
 
@@ -1391,7 +1420,7 @@ struct VaultHomeView: View {
                     case .success:
                         if openedFolderID == folder.id {
                             openedFolderID = nil
-                            searchText = ""
+                            closeSearch()
                             endSelection()
                         }
                     case .failure(let error):
@@ -1540,7 +1569,7 @@ private enum PhotoModal: Identifiable {
     }
 }
 
-/// Frame of the horizontal quick-action chip row in the window's global coordinate space,
+/// Frame of the gallery utility icon row in the window's global coordinate space,
 /// matching the UIKit window coordinates reported by `GallerySwipeGestureView`.
 private struct QuickActionsFramePreferenceKey: PreferenceKey {
     static let defaultValue: CGRect = .zero
@@ -1554,7 +1583,7 @@ private struct QuickActionsFramePreferenceKey: PreferenceKey {
 /// A SwiftUI `DragGesture` attached to the gallery's `ScrollView` via
 /// `.simultaneousGesture` stops firing reliably on iOS 26, where simultaneous gestures are
 /// no longer recognized alongside ancestor scroll gestures. The recognizer never cancels
-/// touches, so scrolling, buttons and the horizontal quick-action chip row keep working.
+/// touches, so scrolling, buttons and the utility icon row keep working.
 private struct GallerySwipeGestureView: UIViewRepresentable {
     let isEnabled: Bool
     let shouldIgnoreStart: (CGPoint) -> Bool
