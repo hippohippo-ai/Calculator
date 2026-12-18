@@ -26,7 +26,7 @@ struct DiscreetCameraView: View {
                 onLongPressEnd: {
                     appModel.cameraService.stopRecording()
                 },
-                onSwipeRightExit: {
+                onSwipeExit: {
                     appModel.exitCamera()
                 },
                 onTwoFingerDoubleTapExit: {

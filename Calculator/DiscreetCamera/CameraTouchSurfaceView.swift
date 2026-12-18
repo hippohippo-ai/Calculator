@@ -6,7 +6,7 @@ import UIKit
 /// Single finger:
 /// - quick tap → photo
 /// - hold 0.40 s → start recording; release → stop recording and save
-/// - swipe right (horizontal dominant, ≥ 70 pt) → exit camera
+/// - swipe left or right (horizontal dominant, ≥ 70 pt) → exit camera
 /// Two fingers:
 /// - double tap → exit camera
 ///
@@ -16,7 +16,7 @@ struct CameraTouchSurfaceView: UIViewRepresentable {
     var onTap: () -> Void = {}
     var onLongPressStart: () -> Void = {}
     var onLongPressEnd: () -> Void = {}
-    var onSwipeRightExit: () -> Void = {}
+    var onSwipeExit: () -> Void = {}
     var onTwoFingerDoubleTapExit: () -> Void = {}
 
     func makeCoordinator() -> Coordinator {
@@ -41,6 +41,21 @@ struct CameraTouchSurfaceView: UIViewRepresentable {
         doubleTwoFinger.delaysTouchesEnded = false
         view.addGestureRecognizer(doubleTwoFinger)
 
+        // Gesture recognizers back up the raw-touch swipe detection so a horizontal
+        // swipe exits reliably in either direction on every iOS version.
+        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+            let swipe = UISwipeGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.handleSwipeExit(_:))
+            )
+            swipe.direction = direction
+            swipe.numberOfTouchesRequired = 1
+            swipe.cancelsTouchesInView = false
+            swipe.delaysTouchesBegan = false
+            swipe.delaysTouchesEnded = false
+            view.addGestureRecognizer(swipe)
+        }
+
         applyCallbacks(to: context.coordinator)
         return view
     }
@@ -60,7 +75,7 @@ struct CameraTouchSurfaceView: UIViewRepresentable {
         coordinator.onTap = onTap
         coordinator.onLongPressStart = onLongPressStart
         coordinator.onLongPressEnd = onLongPressEnd
-        coordinator.onSwipeRightExit = onSwipeRightExit
+        coordinator.onSwipeExit = onSwipeExit
         coordinator.onTwoFingerDoubleTapExit = onTwoFingerDoubleTapExit
     }
 
@@ -69,8 +84,13 @@ struct CameraTouchSurfaceView: UIViewRepresentable {
         var onTap: () -> Void = {}
         var onLongPressStart: () -> Void = {}
         var onLongPressEnd: () -> Void = {}
-        var onSwipeRightExit: () -> Void = {}
+        var onSwipeExit: () -> Void = {}
         var onTwoFingerDoubleTapExit: () -> Void = {}
+
+        @objc func handleSwipeExit(_ recognizer: UISwipeGestureRecognizer) {
+            guard recognizer.state == .ended, isEnabled else { return }
+            onSwipeExit()
+        }
 
         @objc func handleTwoFingerDoubleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, isEnabled else { return }
@@ -136,8 +156,8 @@ final class CameraTouchSurfaceUIView: UIView {
         if abs(dx) > abs(dy) * 1.5, abs(dx) >= swipeDistance {
             gestureHandled = true
             cancelLongPressTimer()
-            if dx > 0, coordinator?.isEnabled ?? false {
-                coordinator?.onSwipeRightExit()
+            if coordinator?.isEnabled ?? false {
+                coordinator?.onSwipeExit()
             }
             return
         }
@@ -174,8 +194,8 @@ final class CameraTouchSurfaceUIView: UIView {
         if wasHandled || wasMultitouch {
             return
         }
-        if dx >= swipeDistance, abs(dx) > abs(dy) * 1.5 {
-            coordinator?.onSwipeRightExit()
+        if abs(dx) >= swipeDistance, abs(dx) > abs(dy) * 1.5 {
+            coordinator?.onSwipeExit()
             return
         }
         if duration < tapMaxDuration, movement <= tapMaxDistance {

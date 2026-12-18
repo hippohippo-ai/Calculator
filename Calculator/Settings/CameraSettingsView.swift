@@ -323,7 +323,7 @@ struct CameraSettingsView: View {
             Toggle(isOn: $settings.indicatorEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("极暗像素指示点")
-                    Text("黑屏右下角显示 2×2 pt 极暗微光点：拍照微闪一下，录像时暗红缓慢呼吸闪烁，便于暗处确认状态。")
+                    Text("黑屏右下角显示 2×2 pt 极暗微光点：拍照微闪一下，录像时暗红缓慢呼吸闪烁，便于暗处确认状态。此开关只控制 App 自绘的暗红微光点，不能关闭或调暗 iOS 系统的绿色相机指示点。")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                         .fixedSize(horizontal: false, vertical: true)
@@ -333,7 +333,7 @@ struct CameraSettingsView: View {
         } header: {
             Text("盲操辅助反馈")
         } footer: {
-            Text("黑屏期间保持屏幕常亮（禁用自动锁屏），退出黑屏或锁屏时恢复。默认绝对静音，强制关闭闪光灯与手电筒。")
+            Text("黑屏期间保持屏幕常亮（禁用自动锁屏），退出黑屏或锁屏时恢复。默认绝对静音，强制关闭闪光灯与手电筒。相机运行时状态栏/灵动岛的绿色指示点是 iOS 系统强制显示的隐私标记，任何 App 都无法隐藏或调暗。")
         }
     }
 

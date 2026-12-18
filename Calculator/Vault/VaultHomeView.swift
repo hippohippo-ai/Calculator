@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Encrypted gallery home: three categories, custom folders, grid/list, sorting,
@@ -63,12 +64,19 @@ struct VaultHomeView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 24)
                 }
-                .simultaneousGesture(gallerySwipeGesture)
 
                 bottomArea
             }
         }
-        .coordinateSpace(name: "vaultRoot")
+        .background(
+            GallerySwipeGestureView(
+                isEnabled: galleryNavigationAllowed,
+                shouldIgnoreStart: { point in quickActionsFrame.contains(point) },
+                onSwipeLeft: { handleGallerySwipeLeft() },
+                onSwipeRight: { handleGallerySwipeRight() }
+            )
+            .allowsHitTesting(false)
+        )
         .onPreferenceChange(QuickActionsFramePreferenceKey.self) { frame in
             quickActionsFrame = frame
         }
@@ -257,7 +265,7 @@ struct VaultHomeView: View {
                 .padding(.top, 1)
             Text(
                 openedFolder == nil
-                    ? "在此页面向左滑动可进入纯黑隐蔽相机：点击屏幕或按音量下键拍照，长按录像、松手停止，右滑或双指双击退出。"
+                    ? "在此页面向左滑动可进入纯黑隐蔽相机：点击屏幕或按音量下键拍照，长按录像、松手停止；相机内横向滑动或双指双击退出并锁定回计算器。向右滑动可返回计算器。"
                     : "所有文件均以 AES-GCM 加密保存在应用沙盒的受保护目录中。"
             )
             .font(.system(size: 11))
@@ -428,7 +436,7 @@ struct VaultHomeView: View {
             GeometryReader { proxy in
                 Color.clear.preference(
                     key: QuickActionsFramePreferenceKey.self,
-                    value: proxy.frame(in: .named("vaultRoot"))
+                    value: proxy.frame(in: .global)
                 )
             }
         )
@@ -1175,32 +1183,29 @@ struct VaultHomeView: View {
         }
     }
 
-    // MARK: - Swipe left to camera
+    // MARK: - Gallery navigation swipes
 
-    private var gallerySwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 30, coordinateSpace: .named("vaultRoot"))
-            .onEnded { value in
-                handleGalleryDrag(value)
-            }
+    private var galleryNavigationAllowed: Bool {
+        appModel.screen == .vault
+            && !appModel.isStoppingCamera
+            && !showFileImporter
+            && activeSheet == nil
+            && photoModal == nil
+            && appModel.importProgress == nil
+            && appModel.exportProgress == nil
+            && appModel.shareRequest == nil
+            && appModel.alert == nil
     }
 
-    private func handleGalleryDrag(_ value: DragGesture.Value) {
+    private func handleGallerySwipeLeft() {
         // Only the category root of the gallery opens the camera.
-        guard openedFolder == nil else { return }
-        // The quick-action chip row scrolls horizontally on its own; dragging it must
-        // never open the discreet camera.
-        guard !quickActionsFrame.contains(value.startLocation) else { return }
-        guard !isSelecting, activeSheet == nil, photoModal == nil else { return }
-        guard appModel.importProgress == nil,
-              appModel.exportProgress == nil,
-              appModel.shareRequest == nil,
-              appModel.alert == nil else { return }
-        guard !appModel.isStoppingCamera else { return }
-
-        let dx = value.translation.width
-        let dy = value.translation.height
-        guard dx <= -80, abs(dx) > abs(dy) * 1.6 else { return }
+        guard openedFolder == nil, !isSelecting, galleryNavigationAllowed else { return }
         appModel.enterCamera()
+    }
+
+    private func handleGallerySwipeRight() {
+        guard galleryNavigationAllowed else { return }
+        appModel.lockVaultNow()
     }
 
     // MARK: - Imports
@@ -1527,11 +1532,118 @@ private enum PhotoModal: Identifiable {
     }
 }
 
-/// Frame of the horizontal quick-action chip row in the gallery's root coordinate space.
+/// Frame of the horizontal quick-action chip row in the window's global coordinate space,
+/// matching the UIKit window coordinates reported by `GallerySwipeGestureView`.
 private struct QuickActionsFramePreferenceKey: PreferenceKey {
     static let defaultValue: CGRect = .zero
 
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
         value = nextValue()
+    }
+}
+
+/// Observes horizontal swipes across the gallery with a window-level UIKit pan recognizer.
+/// A SwiftUI `DragGesture` attached to the gallery's `ScrollView` via
+/// `.simultaneousGesture` stops firing reliably on iOS 26, where simultaneous gestures are
+/// no longer recognized alongside ancestor scroll gestures. The recognizer never cancels
+/// touches, so scrolling, buttons and the horizontal quick-action chip row keep working.
+private struct GallerySwipeGestureView: UIViewRepresentable {
+    let isEnabled: Bool
+    let shouldIgnoreStart: (CGPoint) -> Bool
+    let onSwipeLeft: () -> Void
+    let onSwipeRight: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        let coordinator = context.coordinator
+        view.onWindowChanged = { [weak view] in
+            coordinator.attach(to: view?.window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.attach(to: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChanged: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChanged?()
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: GallerySwipeGestureView
+        private weak var window: UIWindow?
+        private var panRecognizer: UIPanGestureRecognizer?
+
+        init(_ parent: GallerySwipeGestureView) {
+            self.parent = parent
+        }
+
+        func attach(to window: UIWindow?) {
+            guard let window = window else {
+                detach()
+                return
+            }
+            if self.window === window, panRecognizer != nil { return }
+            detach()
+            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.minimumNumberOfTouches = 1
+            recognizer.maximumNumberOfTouches = 1
+            recognizer.cancelsTouchesInView = false
+            recognizer.delaysTouchesBegan = false
+            recognizer.delaysTouchesEnded = false
+            recognizer.delegate = self
+            window.addGestureRecognizer(recognizer)
+            self.window = window
+            panRecognizer = recognizer
+        }
+
+        func detach() {
+            if let panRecognizer = panRecognizer {
+                panRecognizer.delegate = nil
+                panRecognizer.view?.removeGestureRecognizer(panRecognizer)
+            }
+            panRecognizer = nil
+            window = nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard recognizer.state == .ended, parent.isEnabled, let window = window else { return }
+            let translation = recognizer.translation(in: window)
+            let dx = translation.x
+            let dy = translation.y
+            guard abs(dx) >= 80, abs(dx) > abs(dy) * 1.6 else { return }
+            let location = recognizer.location(in: window)
+            let start = CGPoint(x: location.x - dx, y: location.y - dy)
+            guard !parent.shouldIgnoreStart(start) else { return }
+            if dx < 0 {
+                parent.onSwipeLeft()
+            } else {
+                parent.onSwipeRight()
+            }
+        }
     }
 }

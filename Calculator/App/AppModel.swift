@@ -70,7 +70,7 @@ final class AppModel: NSObject, ObservableObject {
     /// willResignActive and didEnterBackground; the second call must reuse the first drain.
     private struct CameraDrainSession {
         let id: UUID
-        let epoch: UUID
+        var epoch: UUID
         var preservingActiveShare: Bool
         var skipExporterCleanup: Bool
         /// True after the background-task expiration path has already released keys and
@@ -609,6 +609,26 @@ final class AppModel: NSObject, ObservableObject {
         if var drain = cameraDrain {
             drain.preservingActiveShare = keepActiveShare
             drain.skipExporterCleanup = deferExporterCleanup
+            if drain.epoch != vaultEpoch {
+                // The vault was unlocked again while the previous drain was still stopping.
+                // Start a fresh cleanup epoch for this lock so the stop callback releases the
+                // new session instead of skipping cleanup and leaving the vault unlocked.
+                let newEpoch = UUID()
+                vaultEpoch = newEpoch
+                drain.epoch = newEpoch
+                drain.cleanupDone = false
+                cameraDrain = drain
+                if drain.backgroundTask == .invalid {
+                    let task = beginCameraDrainBackgroundTask(drainID: drain.id)
+                    cameraDrain?.backgroundTask = task
+                }
+                if cameraDrain?.cleanupDone == true {
+                    // Expiration fired synchronously while `beginBackgroundTask` was returning.
+                    endCameraDrainBackgroundTask()
+                }
+                terminateProcessIfRequested()
+                return
+            }
             cameraDrain = drain
             terminateProcessIfRequested()
             return
@@ -638,16 +658,7 @@ final class AppModel: NSObject, ObservableObject {
             cleanupDone: false
         )
 
-        let task = UIApplication.shared.beginBackgroundTask(withName: "VaultCameraDrain") { [weak self] in
-            guard let self = self else { return }
-            if Thread.isMainThread {
-                self.handleCameraDrainExpiration(drainID: drainID)
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.handleCameraDrainExpiration(drainID: drainID)
-                }
-            }
-        }
+        let task = beginCameraDrainBackgroundTask(drainID: drainID)
         cameraDrain?.backgroundTask = task
         if cameraDrain?.cleanupDone == true {
             // Expiration fired synchronously while `beginBackgroundTask` was returning.
@@ -656,7 +667,20 @@ final class AppModel: NSObject, ObservableObject {
 
         cameraService.stopAndTeardown(reason: .hardLock) { [weak self] in
             DispatchQueue.main.async {
-                self?.completeCameraDrain(drainID: drainID, lockEpoch: lockEpoch)
+                self?.completeCameraDrain(drainID: drainID)
+            }
+        }
+    }
+
+    private func beginCameraDrainBackgroundTask(drainID: UUID) -> UIBackgroundTaskIdentifier {
+        UIApplication.shared.beginBackgroundTask(withName: "VaultCameraDrain") { [weak self] in
+            guard let self = self else { return }
+            if Thread.isMainThread {
+                self.handleCameraDrainExpiration(drainID: drainID)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleCameraDrainExpiration(drainID: drainID)
+                }
             }
         }
     }
@@ -698,12 +722,12 @@ final class AppModel: NSObject, ObservableObject {
         terminateProcessIfRequested()
     }
 
-    private func completeCameraDrain(drainID: UUID, lockEpoch: UUID) {
+    private func completeCameraDrain(drainID: UUID) {
         guard let drain = cameraDrain, drain.id == drainID else {
             terminateProcessIfRequested()
             return
         }
-        if !drain.cleanupDone, vaultEpoch == lockEpoch {
+        if !drain.cleanupDone, vaultEpoch == drain.epoch {
             finishHardLockCleanup(
                 preservingActiveShare: drain.preservingActiveShare,
                 skipExporterCleanup: drain.skipExporterCleanup
@@ -856,36 +880,13 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    /// User-initiated exit (swipe right or two-finger double tap). Recording is stopped and
-    /// saved; the screen stays black until finished files are encrypted into the vault, then
-    /// returns to the gallery. An 8-second fallback prevents ever being stuck on black.
+    /// User-initiated exit (horizontal swipe or two-finger double tap). Stops and saves
+    /// any recording through the camera-drain lock path, then locks the vault and returns
+    /// to the calculator. The drain keeps the master key alive until pending files are
+    /// encrypted, and background-task expiration still releases the vault if saving stalls.
     func exitCamera() {
         guard screen == .camera, !isStoppingCamera else { return }
-        isStoppingCamera = true
-        volumeMonitor.deactivate()
-        let epoch = vaultEpoch
-
-        let fallback = DispatchWorkItem { [weak self] in
-            guard let self = self, self.screen == .camera, self.isStoppingCamera else { return }
-            UIApplication.shared.isIdleTimerDisabled = false
-            self.isStoppingCamera = false
-            self.screen = .vault
-            self.alert = AppAlert(
-                title: "相机仍在后台保存",
-                message: "退出处理耗时较长，已先返回图库。未完成的拍摄文件会保留在受保护目录，并在下次解锁时自动恢复。"
-            )
-        }
-        cameraService.stopAndTeardown(reason: .userExit) { [weak self] in
-            fallback.cancel()
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                UIApplication.shared.isIdleTimerDisabled = false
-                self.isStoppingCamera = false
-                guard self.screen == .camera, self.vaultEpoch == epoch else { return }
-                self.screen = .vault
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: fallback)
+        hardLock()
     }
 
     private func handleCameraError(_ error: CameraError) {
