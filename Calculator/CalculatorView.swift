@@ -31,10 +31,10 @@ struct CalculatorView: View {
         }
         .background(Color.black.ignoresSafeArea())
         .accessibilityElement(children: .contain)
-        .onChange(of: engine.displayText) { newValue in
+        .onChange(of: engine.displayText) { _, newValue in
             appModel.setCalculatorActiveInput(newValue != "0" || engine.pendingOperation != nil)
         }
-        .onChange(of: engine.pendingOperation) { newValue in
+        .onChange(of: engine.pendingOperation) { _, newValue in
             appModel.setCalculatorActiveInput(engine.displayText != "0" || newValue != nil)
         }
     }
