@@ -17,6 +17,9 @@ final class SystemPhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDelega
     private let lock = NSLock()
     private var photoData: Data?
     private var photoFailure: CameraError?
+    /// True only after `didFinishProcessingLivePhotoToMovieFileAt` reported that the
+    /// paired movie file is complete and ready to be consumed.
+    private var liveMovieDelivered = false
     private var liveMovieError: Error?
     private var didFinish = false
 
@@ -75,6 +78,7 @@ final class SystemPhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDelega
         error: Error?
     ) {
         lock.lock()
+        liveMovieDelivered = true
         liveMovieError = error
         lock.unlock()
     }
@@ -93,12 +97,15 @@ final class SystemPhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDelega
         let data = photoData
         let photoFailure = photoFailure
         let liveMovieError = liveMovieError
+        let liveMovieDelivered = liveMovieDelivered
         lock.unlock()
+        // Only pair a movie that the system explicitly finished writing; a movie callback
+        // that never arrived can leave a partial, unplayable `.mov` behind.
         finalize(
             data: data,
             photoFailure: photoFailure,
             liveMovieError: liveMovieError,
-            allowLivePair: error == nil
+            allowLivePair: error == nil && liveMovieDelivered
         )
     }
 
@@ -150,28 +157,49 @@ final class SystemPhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDelega
         // A Live Photo movie is optional for the still to survive: if the system failed to
         // finish the movie or the capture reported an error, discard any partial file and
         // deliver the still on its own.
-        var pairedLiveURL: URL?
         if mode == .systemLivePhoto, let movieURL = liveMovieURL {
             let attributes = try? fm.attributesOfItem(atPath: movieURL.path)
             let movieSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
             if allowLivePair, liveMovieError == nil, fm.fileExists(atPath: movieURL.path), movieSize > 0 {
+                validateAndDeliverLiveMovie(at: movieURL)
+                return
+            }
+            try? fm.removeItem(at: movieURL)
+        }
+        deliverPhoto(liveClipURL: nil)
+    }
+
+    /// Verifies that the system-written paired movie is a real, playable video before it is
+    /// paired with the still. A truncated or undecodable movie is discarded so the vault
+    /// never stores an unplayable Live clip, and the still photo is delivered on its own.
+    private func validateAndDeliverLiveMovie(at movieURL: URL) {
+        Task {
+            let asset = AVURLAsset(url: movieURL)
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+            let duration = (try? await asset.load(.duration))?.seconds ?? 0
+            let valid = playable && !videoTracks.isEmpty && duration.isFinite && duration > 0
+            if valid {
                 do {
                     try SecureFileStore.setCompleteProtection(at: movieURL)
-                    pairedLiveURL = movieURL
+                    self.deliverPhoto(liveClipURL: movieURL)
+                    return
                 } catch {
-                    try? fm.removeItem(at: movieURL)
+                    // Fall through and discard the unusable movie.
                 }
-            } else {
-                try? fm.removeItem(at: movieURL)
             }
+            try? FileManager.default.removeItem(at: movieURL)
+            self.deliverPhoto(liveClipURL: nil)
         }
+    }
 
+    private func deliverPhoto(liveClipURL: URL?) {
         let pending = PendingCameraMedia(
             mediaType: .photo,
             fileURL: outputURL,
             lens: lens,
             recordedAt: recordedAt,
-            liveClipURL: pairedLiveURL
+            liveClipURL: liveClipURL
         )
         deliver(.success(pending))
     }

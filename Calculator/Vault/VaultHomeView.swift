@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Encrypted gallery home: three categories, custom folders, grid/list, sorting,
-/// multi-selection export, imports, and swipe-left entry into the discreet camera.
+/// multi-selection export, imports, and swipe-right lock back to the calculator.
 struct VaultHomeView: View {
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var repository: VaultRepository
@@ -76,7 +76,6 @@ struct VaultHomeView: View {
             GallerySwipeGestureView(
                 isEnabled: galleryNavigationAllowed,
                 shouldIgnoreStart: { point in quickActionsFrame.contains(point) },
-                onSwipeLeft: { handleGallerySwipeLeft() },
                 onSwipeRight: { handleGallerySwipeRight() }
             )
             .allowsHitTesting(false)
@@ -287,7 +286,7 @@ struct VaultHomeView: View {
     @ViewBuilder
     private var hintFooter: some View {
         if openedFolder == nil, !isSelecting {
-            Text("左滑相机 · 右滑锁定")
+            Text("右滑返回计算器并锁定")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(AppTheme.tertiaryLabel)
                 .frame(maxWidth: .infinity)
@@ -1234,12 +1233,6 @@ struct VaultHomeView: View {
             && appModel.alert == nil
     }
 
-    private func handleGallerySwipeLeft() {
-        // Only the category root of the gallery opens the camera.
-        guard openedFolder == nil, !isSelecting, galleryNavigationAllowed else { return }
-        appModel.enterCamera()
-    }
-
     private func handleGallerySwipeRight() {
         guard galleryNavigationAllowed else { return }
         appModel.lockVaultNow()
@@ -1579,15 +1572,15 @@ private struct QuickActionsFramePreferenceKey: PreferenceKey {
     }
 }
 
-/// Observes horizontal swipes across the gallery with a window-level UIKit pan recognizer.
-/// A SwiftUI `DragGesture` attached to the gallery's `ScrollView` via
-/// `.simultaneousGesture` stops firing reliably on iOS 26, where simultaneous gestures are
-/// no longer recognized alongside ancestor scroll gestures. The recognizer never cancels
-/// touches, so scrolling, buttons and the utility icon row keep working.
+/// Observes a rightward horizontal swipe across the gallery with a window-level UIKit pan
+/// recognizer to lock the vault and return to the calculator. A SwiftUI `DragGesture`
+/// attached to the gallery's `ScrollView` via `.simultaneousGesture` stops firing reliably
+/// on iOS 26, where simultaneous gestures are no longer recognized alongside ancestor
+/// scroll gestures. The recognizer never cancels touches, so scrolling, buttons and the
+/// utility icon row keep working.
 private struct GallerySwipeGestureView: UIViewRepresentable {
     let isEnabled: Bool
     let shouldIgnoreStart: (CGPoint) -> Bool
-    let onSwipeLeft: () -> Void
     let onSwipeRight: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1676,11 +1669,8 @@ private struct GallerySwipeGestureView: UIViewRepresentable {
             let location = recognizer.location(in: window)
             let start = CGPoint(x: location.x - dx, y: location.y - dy)
             guard !parent.shouldIgnoreStart(start) else { return }
-            if dx < 0 {
-                parent.onSwipeLeft()
-            } else {
-                parent.onSwipeRight()
-            }
+            guard dx > 0 else { return }
+            parent.onSwipeRight()
         }
     }
 }

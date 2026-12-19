@@ -1,17 +1,17 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import AVKit
-import Photos
-import PhotosUI
 
 /// Full-screen secure paged viewer for photos and videos.
 ///
 /// - Only the currently selected page is mounted, so swiping away immediately tears down
 ///   its decrypted temporary files and video player.
-/// - Photos are decrypted fully in memory and never touch disk. Real system Live Photos
-///   instead decrypt the still and paired `.mov` into `.complete`-protected files under
-///   `tmp/viewer` only long enough to build a `PHLivePhoto`; both files are removed as soon
-///   as the page disappears or the Live Photo fails to build.
+/// - Photos are decrypted fully in memory and never touch disk. A Live photo's companion
+///   clip (`.mov` for system Live Photos or `.mp4` for the silent fallback) is decrypted
+///   into a `.complete`-protected file under `tmp/viewer` and played with `AVPlayer`:
+///   inline while the photo is pressed, or full-screen with controls from the LIVE badge.
+///   The temporary file is removed as soon as the page closes.
 /// - Videos are decrypted into a `.complete`-protected file under `tmp/viewer`, played with
 ///   `AVPlayerViewController`, and the temporary file is removed as soon as the page closes.
 struct SecureMediaViewer: View {
@@ -124,13 +124,11 @@ private struct SingleMediaPageView: View {
 
     @State private var photoImage: UIImage?
     @State private var preparedVideoURL: URL?
-    /// Legacy silent companion clip (`.mp4`), played while pressing the photo.
+    /// Decrypted Live companion clip (`.mov` or `.mp4`), played while pressing the photo
+    /// or full-screen from the LIVE badge.
     @State private var preparedLiveURL: URL?
-    /// Temporary still + `.mov` used only to build a real system Live Photo.
-    @State private var preparedLivePhotoImageURL: URL?
-    @State private var preparedLivePhotoMovieURL: URL?
-    @State private var systemLivePhoto: PHLivePhoto?
     @State private var isLivePressing = false
+    @State private var isLivePlayerPresented = false
     @State private var isLoading = true
     @State private var errorMessage: String?
 
@@ -148,6 +146,11 @@ private struct SingleMediaPageView: View {
         }
         .onDisappear {
             cleanup()
+        }
+        .fullScreenCover(isPresented: $isLivePlayerPresented) {
+            if let liveURL = preparedLiveURL {
+                livePlayerOverlay(url: liveURL)
+            }
         }
     }
 
@@ -168,31 +171,24 @@ private struct SingleMediaPageView: View {
         }
     }
 
-    /// Legacy silent-clip playback is only available while the photo shows its unedited
+    /// Companion-clip playback works the same for system Live Photo `.mov` movies and
+    /// legacy `.mp4` silent clips. It is only available while the photo shows its unedited
     /// original; editing keeps the original and its clip intact, so reverting restores it.
     private var livePlaybackEnabled: Bool {
-        item.isLivePhoto && !item.isSystemLivePhoto && !item.isEdited && preparedLiveURL != nil
-    }
-
-    /// Real system Live Photos use the native `PHLivePhotoView` long-press playback.
-    private var systemLivePlaybackEnabled: Bool {
-        item.isSystemLivePhoto && !item.isEdited && systemLivePhoto != nil
+        item.isLivePhoto && !item.isEdited && preparedLiveURL != nil
     }
 
     @ViewBuilder
     private var photoContent: some View {
-        if item.isSystemLivePhoto, !item.isEdited, let livePhoto = systemLivePhoto {
-            SystemLivePhotoView(livePhoto: livePhoto)
-                .ignoresSafeArea()
-                .overlay(alignment: .bottomLeading) {
-                    photoBadge
-                }
-        } else if let image = photoImage {
+        if let image = photoImage {
             ZStack {
                 ZoomableImageView(
                     image: image,
                     onLongPressChanged: livePlaybackEnabled ? { pressing in
                         isLivePressing = pressing
+                        if pressing {
+                            isLivePlayerPresented = false
+                        }
                     } : nil
                 )
                 .ignoresSafeArea()
@@ -220,11 +216,53 @@ private struct SingleMediaPageView: View {
 
     @ViewBuilder
     private var photoBadge: some View {
-        if systemLivePlaybackEnabled || livePlaybackEnabled {
-            badgeLabel(icon: "livephoto", text: "LIVE · 长按播放")
+        if livePlaybackEnabled {
+            Button {
+                isLivePressing = false
+                isLivePlayerPresented = true
+            } label: {
+                badgeLabel(icon: "livephoto", text: "LIVE · 点按或长按播放")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("播放实况视频")
         } else if item.isEdited {
             badgeLabel(icon: "crop.rotate", text: "已编辑 · 显示修改后的版本")
         }
+    }
+
+    /// Full-screen playback of the decrypted Live companion clip with standard controls.
+    /// Presented as a full-screen cover so the viewer's filename header stays underneath.
+    private func livePlayerOverlay(url: URL) -> some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            SecureVideoPlayerView(url: url)
+                .ignoresSafeArea()
+
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        isLivePlayerPresented = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 36, height: 36)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                    }
+                    .accessibilityLabel("关闭实况视频")
+                    .padding(.trailing, 14)
+                    .padding(.top, 6)
+                }
+                Spacer()
+            }
+        }
+        .statusBarHidden(true)
+        .preferredColorScheme(.dark)
     }
 
     private func badgeLabel(icon: String, text: String) -> some View {
@@ -310,6 +348,17 @@ private struct SingleMediaPageView: View {
     private func loadContent() async {
         isLoading = true
         errorMessage = nil
+        isLivePressing = false
+        isLivePlayerPresented = false
+        photoImage = nil
+        if let url = preparedVideoURL {
+            repository.removeViewerFile(at: url)
+            preparedVideoURL = nil
+        }
+        if let url = preparedLiveURL {
+            repository.removeViewerFile(at: url)
+            preparedLiveURL = nil
+        }
         switch item.mediaKind {
         case .photo:
             let image = await repository.loadPhotoAsync(for: item)
@@ -319,22 +368,8 @@ private struct SingleMediaPageView: View {
                 errorMessage = "图片解密失败或文件已损坏。"
             }
             isLoading = false
-            if image != nil, item.isSystemLivePhoto, !item.isEdited {
-                await loadSystemLivePhoto()
-            } else if image != nil, item.isLivePhoto, !item.isEdited, let liveName = item.liveVideoFileName {
-                do {
-                    let url = try await repository.prepareAuxiliaryViewerFileAsync(
-                        encryptedFileName: liveName,
-                        originalName: "\(item.displayName)_Live.mp4"
-                    )
-                    guard !Task.isCancelled else {
-                        repository.removeViewerFile(at: url)
-                        return
-                    }
-                    preparedLiveURL = url
-                } catch {
-                    // Live motion is optional; keep showing the still photo.
-                }
+            if image != nil, item.isLivePhoto, !item.isEdited, let liveName = item.liveVideoFileName {
+                await loadLiveClip(encryptedFileName: liveName)
             }
         case .video:
             do {
@@ -393,102 +428,53 @@ private struct SingleMediaPageView: View {
         }
     }
 
-    /// Decrypts the original still and system-paired `.mov` to protected temporary files,
-    /// asks PhotoKit for a `PHLivePhoto` (no library access or write), and removes the
-    /// temporary files immediately if playback cannot be prepared.
-    private func loadSystemLivePhoto() async {
-        let imageURL: URL
+    /// Decrypts the Live companion clip (system `.mov` or silent `.mp4`) into a protected
+    /// temporary file, verifies that `AVPlayer` can actually play it, and exposes it for
+    /// long-press or full-screen playback. A missing or unplayable clip never blocks the
+    /// still photo; the LIVE badge simply stays hidden.
+    private func loadLiveClip(encryptedFileName: String) async {
         do {
-            imageURL = try await repository.prepareViewerFileAsync(for: item)
-        } catch {
-            return
-        }
-        guard !Task.isCancelled else {
-            repository.removeViewerFile(at: imageURL)
-            return
-        }
-        guard let liveName = item.liveVideoFileName else {
-            repository.removeViewerFile(at: imageURL)
-            return
-        }
-        let movieURL: URL
-        do {
-            movieURL = try await repository.prepareAuxiliaryViewerFileAsync(
-                encryptedFileName: liveName,
-                originalName: "\(item.displayName)_Live.mov"
+            let url = try await repository.prepareAuxiliaryViewerFileAsync(
+                encryptedFileName: encryptedFileName,
+                originalName: liveClipFileName()
             )
+            guard !Task.isCancelled else {
+                repository.removeViewerFile(at: url)
+                return
+            }
+            guard await isPlayableVideo(at: url) else {
+                repository.removeViewerFile(at: url)
+                return
+            }
+            guard !Task.isCancelled else {
+                repository.removeViewerFile(at: url)
+                return
+            }
+            preparedLiveURL = url
         } catch {
-            repository.removeViewerFile(at: imageURL)
-            return
-        }
-        guard !Task.isCancelled else {
-            repository.removeViewerFile(at: imageURL)
-            repository.removeViewerFile(at: movieURL)
-            return
-        }
-        preparedLivePhotoImageURL = imageURL
-        preparedLivePhotoMovieURL = movieURL
-        let livePhoto = await requestLivePhoto(imageURL: imageURL, movieURL: movieURL)
-        guard !Task.isCancelled else { return }
-        if preparedLivePhotoMovieURL == movieURL, let livePhoto = livePhoto {
-            systemLivePhoto = livePhoto
-        } else {
-            // Keep showing the still photo; Live motion is optional.
-            removeSystemLivePhotoFiles()
+            // Live motion is optional; keep showing the still photo.
         }
     }
 
-    private func requestLivePhoto(imageURL: URL, movieURL: URL) async -> PHLivePhoto? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<PHLivePhoto?, Never>) in
-            let lock = NSLock()
-            var didResume = false
-            let resumeOnce: (PHLivePhoto?) -> Void = { livePhoto in
-                lock.lock()
-                let shouldResume = !didResume
-                didResume = true
-                lock.unlock()
-                if shouldResume {
-                    continuation.resume(returning: livePhoto)
-                }
-            }
-            PHLivePhoto.request(
-                withResourceFileURLs: [movieURL, imageURL],
-                placeholderImage: photoImage,
-                targetSize: .zero,
-                contentMode: .aspectFit
-            ) { livePhoto, info in
-                let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? NSNumber)?.boolValue ?? false
-                let isCancelled = (info[PHLivePhotoInfoCancelledKey] as? NSNumber)?.boolValue ?? false
-                let hasError = info[PHLivePhotoInfoErrorKey] != nil
-                if let livePhoto = livePhoto, !isDegraded {
-                    resumeOnce(livePhoto)
-                } else if hasError || isCancelled || (livePhoto == nil && !isDegraded) {
-                    resumeOnce(nil)
-                }
-            }
-            // Never leave the viewer task suspended if PhotoKit never calls back; the still
-            // photo remains visible as the fallback.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-                resumeOnce(nil)
-            }
-        }
+    /// Matches the export naming (`<photo stem>_Live.<ext>`) so the decrypted temporary
+    /// file has the correct container extension for AVPlayer.
+    private func liveClipFileName() -> String {
+        let nsName = item.displayName as NSString
+        let stem = nsName.deletingPathExtension
+        let base = stem.isEmpty ? item.displayName : stem
+        return "\(base)_Live.\(item.liveVideoExtension)"
     }
 
-    private func removeSystemLivePhotoFiles() {
-        systemLivePhoto = nil
-        if let url = preparedLivePhotoImageURL {
-            repository.removeViewerFile(at: url)
-            preparedLivePhotoImageURL = nil
-        }
-        if let url = preparedLivePhotoMovieURL {
-            repository.removeViewerFile(at: url)
-            preparedLivePhotoMovieURL = nil
-        }
+    private func isPlayableVideo(at url: URL) async -> Bool {
+        let asset = AVURLAsset(url: url)
+        guard let playable = try? await asset.load(.isPlayable), playable else { return false }
+        let tracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        return !tracks.isEmpty
     }
 
     private func cleanup() {
         isLivePressing = false
-        removeSystemLivePhotoFiles()
+        isLivePlayerPresented = false
         if let url = preparedVideoURL {
             repository.removeViewerFile(at: url)
             preparedVideoURL = nil
@@ -500,35 +486,8 @@ private struct SingleMediaPageView: View {
     }
 }
 
-/// Native system Live Photo view for real Live Photos. It shows the still and provides the
-/// standard long-press motion playback without Photos library access or writes.
-struct SystemLivePhotoView: UIViewRepresentable {
-    let livePhoto: PHLivePhoto
-
-    func makeUIView(context: Context) -> PHLivePhotoView {
-        let view = PHLivePhotoView()
-        view.contentMode = .scaleAspectFit
-        view.backgroundColor = .clear
-        view.isMuted = true
-        view.livePhoto = livePhoto
-        view.accessibilityLabel = "实况照片，长按播放"
-        return view
-    }
-
-    func updateUIView(_ uiView: PHLivePhotoView, context: Context) {
-        if uiView.livePhoto !== livePhoto {
-            uiView.livePhoto = livePhoto
-        }
-    }
-
-    static func dismantleUIView(_ uiView: PHLivePhotoView, coordinator: ()) {
-        uiView.stopPlayback()
-        uiView.livePhoto = nil
-    }
-}
-
 /// Plays a decrypted Live companion clip while the user holds their finger on the photo.
-/// The player is paused and released as soon as the view is removed.
+/// The player loops the clip and is paused and released as soon as the view is removed.
 struct LiveClipPlayerView: UIViewRepresentable {
     let url: URL
 
@@ -545,19 +504,29 @@ struct LiveClipPlayerView: UIViewRepresentable {
 
 final class LiveClipPlayerUIView: UIView {
     private let player: AVPlayer
-    private let playerLayer: AVPlayerLayer
+    private let playerLayer = AVPlayerLayer()
+    private var endObserver: NSObjectProtocol?
 
     init(url: URL) {
-        let player = AVPlayer(url: url)
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
         player.isMuted = true
-        player.actionAtItemEnd = .pause
-        let playerLayer = AVPlayerLayer(player: player)
-        playerLayer.videoGravity = .resizeAspectFill
+        player.actionAtItemEnd = .none
         self.player = player
-        self.playerLayer = playerLayer
         super.init(frame: .zero)
         backgroundColor = .black
+        playerLayer.player = player
+        playerLayer.videoGravity = .resizeAspect
         layer.addSublayer(playerLayer)
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.player.seek(to: .zero)
+            self.player.play()
+        }
         player.play()
     }
 
@@ -567,12 +536,25 @@ final class LiveClipPlayerUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
+        CATransaction.commit()
     }
 
     func stop() {
+        if let endObserver = endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
         player.pause()
         player.replaceCurrentItem(with: nil)
+    }
+
+    deinit {
+        if let endObserver = endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
     }
 }
 

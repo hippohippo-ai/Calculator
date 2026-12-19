@@ -236,7 +236,7 @@ struct CameraSettingsView: View {
             Toggle(isOn: $settings.livePhotoEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("实况照片（Live Photo）")
-                    Text("单摄且系统允许严格静音时，优先拍摄真实系统实况照片（始终无声、不添加麦克风输入，照片与 .mov 配对保存）；受限地区、双摄、不支持或开启“录像时同时录音”时自动回退为约 2 秒静音短片。查看器内长按播放。与 Apple Pro RAW 互斥。")
+                    Text("单摄且系统允许严格静音时，优先拍摄真实系统实况照片（始终无声、不添加麦克风输入，照片与 .mov 配对保存）；受限地区、双摄、不支持或开启“录像时同时录音”时自动回退为约 2 秒静音短片。查看器内长按照片或点按 LIVE 标记播放。实况短片随照片一起保存和管理（删除、恢复、导出），不会单独显示在“视频”中。与 Apple Pro RAW 互斥。")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                         .fixedSize(horizontal: false, vertical: true)
@@ -333,7 +333,7 @@ struct CameraSettingsView: View {
         } header: {
             Text("盲操辅助反馈")
         } footer: {
-            Text("黑屏期间保持屏幕常亮（禁用自动锁屏），退出黑屏或锁屏时恢复。默认绝对静音，强制关闭闪光灯与手电筒。相机运行时状态栏/灵动岛的绿色指示点是 iOS 系统强制显示的隐私标记，任何 App 都无法隐藏或调暗。")
+            Text("相机打开期间屏幕保持常亮（禁用自动锁屏），屏幕亮度强制降到最低并持续锁定，系统自动亮度、控制中心等都无法调高，退出相机、锁屏或切到后台时恢复原亮度。默认绝对静音，强制关闭闪光灯与手电筒。相机运行时状态栏/灵动岛的绿色指示点是 iOS 系统强制显示的隐私标记，任何 App 都无法隐藏或调暗。")
         }
     }
 
@@ -349,7 +349,7 @@ struct CameraSettingsView: View {
             noteRow(
                 icon: "livephoto",
                 title: "实况与 Pro RAW（互斥）",
-                detail: "真实实况照片仅在单摄可用时保存照片 + 配对 .mov，且始终不添加麦克风输入、保持无声（开启“录像时同时录音”时自动使用静音短片回退，保证录像仍可录音）。真实 ProRAW 仅在单摄且支持所选镜头的机型保存 DNG；回退模式分别生成约 2 秒静音短片（.mp4）与无损 TIFF。所有原图、实况内容与编辑副本都加密存储，不会出现在系统相册。"
+                detail: "真实实况照片仅在单摄可用时保存照片 + 配对 .mov，且始终不添加麦克风输入、保持无声（开启“录像时同时录音”时自动使用静音短片回退，保证录像仍可录音）。真实 ProRAW 仅在单摄且支持所选镜头的机型保存 DNG；回退模式分别生成约 2 秒静音短片（.mp4）与无损 TIFF。所有原图、实况内容与编辑副本都加密存储，不会出现在系统相册。实况短片随照片一起保存、删除、恢复和导出，不会单独显示在“视频”中。"
             )
             noteRow(
                 icon: "bolt.slash.fill",

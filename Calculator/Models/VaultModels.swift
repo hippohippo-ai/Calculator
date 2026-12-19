@@ -94,6 +94,7 @@ struct VaultItem: Identifiable, Codable, Hashable {
     var liveVideoFileName: String?
     /// Container extension of the Live companion: `mov` for a real system Live Photo,
     /// `mp4` for the legacy silent companion clip. Nil on old indexes defaults to `mp4`.
+    /// Both containers are played directly with `AVPlayer` in the viewer.
     var liveVideoFileExtension: String?
     /// Random UUID file name (with `.vltthumb` suffix) inside `.VaultData/thumbnails/`.
     var thumbnailFileName: String?
@@ -159,12 +160,10 @@ struct VaultItem: Identifiable, Codable, Hashable {
 
     var isLivePhoto: Bool { liveVideoFileName != nil }
 
-    /// True only for a real system Live Photo pair (`.mov` written by AVCapturePhotoOutput).
-    /// Legacy silent companion clips (`.mp4`, or old index entries without an extension)
-    /// keep using the hold-to-play clip player.
-    var isSystemLivePhoto: Bool {
-        guard liveVideoFileName != nil else { return false }
-        return (liveVideoFileExtension ?? "mp4").lowercased() == "mov"
+    /// Stores the encrypted Live companion clip that belongs to this photo.
+    mutating func attachLiveClip(fileName: String, fileExtension: String) {
+        liveVideoFileName = fileName
+        liveVideoFileExtension = fileExtension
     }
 
     /// Extension to use for the companion clip inside exported archives.

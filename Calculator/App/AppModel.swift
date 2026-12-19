@@ -69,6 +69,9 @@ final class AppModel: NSObject, ObservableObject {
     /// User brightness captured before the discreet camera dims the display. Non-nil only
     /// while the camera brightness override is active.
     private var brightnessBeforeCamera: CGFloat?
+    /// Re-asserts minimum brightness while the camera screen is active so system
+    /// auto-brightness, Control Center or other system changes cannot raise it.
+    private var brightnessLockTimer: Timer?
     /// Single-instance camera drain state. A lock-screen transition fires both
     /// willResignActive and didEnterBackground; the second call must reuse the first drain.
     private struct CameraDrainSession {
@@ -124,6 +127,7 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     deinit {
+        brightnessLockTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -195,6 +199,12 @@ final class AppModel: NSObject, ObservableObject {
             self,
             selector: #selector(handleProtectedDataUnavailable),
             name: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleScreenBrightnessChanged),
+            name: UIScreen.brightnessDidChangeNotification,
             object: nil
         )
     }
@@ -864,8 +874,11 @@ final class AppModel: NSObject, ObservableObject {
         cameraService.capturePhoto()
     }
 
+    /// Opens the discreet camera from the calculator. While the vault is locked, captured
+    /// media stays in the protected `.work/camera` directory and is encrypted into the
+    /// vault on the next unlock.
     func enterCamera() {
-        guard screen == .vault, !isStoppingCamera else { return }
+        guard screen == .calculator, !isStoppingCamera else { return }
         guard !cameraService.isBusy else {
             alert = AppAlert(title: "相机正在保存", message: "请稍候片刻再进入隐蔽相机。")
             return
@@ -918,22 +931,62 @@ final class AppModel: NSObject, ObservableObject {
             ?? scenes.first?.screen
     }
 
-    /// Blinds the interface: drops the display to its lowest brightness while the discreet
-    /// camera is open and remembers the user's setting for `restoreScreenBrightness()`.
+    /// Blinds the interface: forces the display to its lowest brightness while the discreet
+    /// camera is open, remembers the user's setting for `restoreScreenBrightness()`, and
+    /// starts the lock that keeps system brightness changes from raising it again.
     private func dimScreenForCamera() {
         guard let screen = activeScreen else { return }
         if brightnessBeforeCamera == nil {
             brightnessBeforeCamera = screen.brightness
         }
-        if screen.brightness > 0 {
+        screen.brightness = 0.0
+        startBrightnessLock()
+    }
+
+    /// Re-applies minimum brightness whenever the display brightness changes while the
+    /// discreet camera is the visible, active screen. Only writes when the brightness has
+    /// actually risen, so the resulting notification never loops.
+    private func enforceCameraBrightness() {
+        guard screen == .camera, !isStoppingCamera, brightnessBeforeCamera != nil else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        guard let screen = activeScreen else { return }
+        if screen.brightness > 0.001 {
             screen.brightness = 0.0
         }
     }
 
-    /// Puts the display back to the brightness captured before the camera opened.
+    private func startBrightnessLock() {
+        guard brightnessLockTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            self?.enforceCameraBrightness()
+        }
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        brightnessLockTimer = timer
+    }
+
+    private func stopBrightnessLock() {
+        brightnessLockTimer?.invalidate()
+        brightnessLockTimer = nil
+    }
+
+    @objc private func handleScreenBrightnessChanged() {
+        if Thread.isMainThread {
+            enforceCameraBrightness()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.enforceCameraBrightness()
+            }
+        }
+    }
+
+    /// Puts the display back to the brightness captured before the camera opened and
+    /// releases the brightness lock.
     private func restoreScreenBrightness() {
-        guard let savedBrightness = brightnessBeforeCamera, let screen = activeScreen else { return }
+        stopBrightnessLock()
+        guard let savedBrightness = brightnessBeforeCamera else { return }
         brightnessBeforeCamera = nil
+        guard let screen = activeScreen else { return }
         screen.brightness = savedBrightness
     }
 
@@ -952,7 +1005,9 @@ final class AppModel: NSObject, ObservableObject {
                 UIApplication.shared.isIdleTimerDisabled = false
                 self.restoreScreenBrightness()
                 self.isStoppingCamera = false
-                self.screen = .vault
+                self.calculatorHasActiveInput = false
+                self.calculatorResetID = UUID()
+                self.screen = .calculator
                 self.alert = AppAlert(title: "隐蔽相机", message: message)
             }
         }

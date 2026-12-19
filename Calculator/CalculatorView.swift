@@ -30,6 +30,13 @@ struct CalculatorView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .background(
+            CalculatorEdgeSwipeView(
+                isEnabled: edgeSwipeEnabled,
+                onSwipeFromLeftEdge: { appModel.enterCamera() }
+            )
+            .allowsHitTesting(false)
+        )
         .accessibilityElement(children: .contain)
         .onChange(of: engine.displayText) { _, newValue in
             appModel.setCalculatorActiveInput(newValue != "0" || engine.pendingOperation != nil)
@@ -37,6 +44,17 @@ struct CalculatorView: View {
         .onChange(of: engine.pendingOperation) { _, newValue in
             appModel.setCalculatorActiveInput(engine.displayText != "0" || newValue != nil)
         }
+    }
+
+    /// The left-edge swipe opens the discreet camera only from a clean, idle calculator.
+    private var edgeSwipeEnabled: Bool {
+        appModel.screen == .calculator
+            && !appModel.isStoppingCamera
+            && appModel.alert == nil
+            && appModel.shareRequest == nil
+            && appModel.exportProgress == nil
+            && appModel.importProgress == nil
+            && !appModel.isCovered
     }
 
     private var displayView: some View {
@@ -225,5 +243,100 @@ private struct CalculatorPressStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.62 : 1.0)
             .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Detects a swipe that starts at the screen's left edge and moves right while the
+/// calculator is visible. The camera entry gesture lives here (not in the gallery):
+/// a window-level `UIScreenEdgePanGestureRecognizer` keeps working alongside the
+/// calculator buttons because it never cancels touches and only accepts edge starts.
+private struct CalculatorEdgeSwipeView: UIViewRepresentable {
+    let isEnabled: Bool
+    let onSwipeFromLeftEdge: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        let coordinator = context.coordinator
+        view.onWindowChanged = { [weak view] in
+            coordinator.attach(to: view?.window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.attach(to: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChanged: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChanged?()
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: CalculatorEdgeSwipeView
+        private weak var window: UIWindow?
+        private var edgeRecognizer: UIScreenEdgePanGestureRecognizer?
+
+        init(_ parent: CalculatorEdgeSwipeView) {
+            self.parent = parent
+        }
+
+        func attach(to window: UIWindow?) {
+            guard let window = window else {
+                detach()
+                return
+            }
+            if self.window === window, edgeRecognizer != nil { return }
+            detach()
+            let recognizer = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+            recognizer.edges = .left
+            recognizer.cancelsTouchesInView = false
+            recognizer.delaysTouchesBegan = false
+            recognizer.delaysTouchesEnded = false
+            recognizer.delegate = self
+            window.addGestureRecognizer(recognizer)
+            self.window = window
+            edgeRecognizer = recognizer
+        }
+
+        func detach() {
+            if let recognizer = edgeRecognizer {
+                recognizer.delegate = nil
+                recognizer.view?.removeGestureRecognizer(recognizer)
+            }
+            edgeRecognizer = nil
+            window = nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        @objc private func handleEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+            guard recognizer.state == .ended, parent.isEnabled, let window = window else { return }
+            let translation = recognizer.translation(in: window)
+            let dx = translation.x
+            let dy = translation.y
+            guard dx >= 60, dx > abs(dy) * 1.2 else { return }
+            parent.onSwipeFromLeftEdge()
+        }
     }
 }
