@@ -3,6 +3,7 @@ import Foundation
 enum SecureFileStoreError: LocalizedError {
     case ioFailure(String)
     case protectionFailure(String)
+    case backupExclusionFailure(String)
 
     var errorDescription: String? {
         switch self {
@@ -10,6 +11,8 @@ enum SecureFileStoreError: LocalizedError {
             return "无法写入受保护文件：\(name)"
         case .protectionFailure(let name):
             return "无法设置文件保护等级：\(name)"
+        case .backupExclusionFailure(let name):
+            return "无法将文件标记为不参与备份：\(name)"
         }
     }
 }
@@ -28,6 +31,19 @@ enum SecureFileStore {
             )
         } catch {
             throw SecureFileStoreError.protectionFailure(url.lastPathComponent)
+        }
+    }
+
+    /// Marks a directory or file as excluded from iCloud and Finder/iTunes backups.
+    /// A directory's exclusion applies to every item inside it.
+    static func excludeFromBackup(at url: URL) throws {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do {
+            try mutableURL.setResourceValues(values)
+        } catch {
+            throw SecureFileStoreError.backupExclusionFailure(url.lastPathComponent)
         }
     }
 

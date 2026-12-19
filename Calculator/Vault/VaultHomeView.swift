@@ -285,8 +285,8 @@ struct VaultHomeView: View {
 
     @ViewBuilder
     private var hintFooter: some View {
-        if openedFolder == nil, !isSelecting {
-            Text("右滑返回计算器并锁定")
+        if !isSelecting {
+            Text(openedFolder == nil ? "右滑返回计算器并锁定" : "右滑返回上一级文件夹")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(AppTheme.tertiaryLabel)
                 .frame(maxWidth: .infinity)
@@ -736,7 +736,23 @@ struct VaultHomeView: View {
     }
 
     private func listSubtitle(for item: VaultItem) -> String {
-        "\(VaultFormat.fileSize(item.fileSize)) · \(VaultFormat.compactDate(item.createdAt))"
+        var parts = [
+            VaultFormat.fileSize(item.fileSize),
+            VaultFormat.compactDate(item.createdAt)
+        ]
+        if item.mediaKind == .video,
+           let duration = item.durationSeconds.flatMap({ VaultFormat.duration($0) }) {
+            parts.append(duration)
+        }
+        if item.mediaKind == .photo, item.isEdited {
+            parts.append("已编辑")
+        } else if item.mediaKind == .photo, item.isLivePhoto {
+            parts.append("LIVE")
+        }
+        if let lensTag = item.lensTag, !lensTag.isEmpty {
+            parts.append(lensTag)
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -1235,7 +1251,15 @@ struct VaultHomeView: View {
 
     private func handleGallerySwipeRight() {
         guard galleryNavigationAllowed else { return }
-        appModel.lockVaultNow()
+        if openedFolderID != nil {
+            // Inside a folder, the same right-edge swipe goes back to the gallery root.
+            // Locking stays on the root screen and on the explicit lock button.
+            openedFolderID = nil
+            closeSearch()
+            endSelection()
+        } else {
+            appModel.lockVaultNow()
+        }
     }
 
     // MARK: - Imports

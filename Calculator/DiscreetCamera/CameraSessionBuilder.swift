@@ -385,10 +385,10 @@ enum CameraSessionBuilder {
     }
 
     private static func applyOrientationAndMirroring(to connection: AVCaptureConnection, lens: CameraLens) {
-        // Setting videoOrientation on an AVCaptureVideoDataOutput connection physically
-        // rotates the pixel buffers into portrait orientation (QA1744).
-        if connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
+        // Rotating the video connection physically rotates the pixel buffers into portrait
+        // orientation (QA1744) so recordings and frame-grabbed photos stay upright.
+        if connection.isVideoRotationAngleSupported(90) {
+            connection.videoRotationAngle = 90
         }
         if lens.isFront, connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false

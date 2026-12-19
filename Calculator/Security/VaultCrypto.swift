@@ -38,9 +38,12 @@ enum VaultCryptoError: LocalizedError {
 enum VaultCrypto {
     static let chunkSize = 1024 * 1024
     static let keyByteCount = 32
-    private static let fileMagic = Data([0x56, 0x4C, 0x54, 0x31]) // "VLT1"
+    private static let fileMagicV1 = Data([0x56, 0x4C, 0x54, 0x31]) // "VLT1"
+    private static let fileMagicV2 = Data([0x56, 0x4C, 0x54, 0x32]) // "VLT2"
+    private static let fileIDByteCount = 16
     private static let masterKeyWrapAAD = Data("Calculator.Vault.MasterKeyWrap.v1".utf8)
-    private static let chunkAADPrefix = Data("Calculator.Vault.FileChunk.v1".utf8)
+    private static let chunkAADPrefixV1 = Data("Calculator.Vault.FileChunk.v1".utf8)
+    private static let chunkAADPrefixV2 = Data("Calculator.Vault.FileChunk.v2".utf8)
     private static let verifierKeyInfo = Data("Calculator.Vault.VerifierKey.v1".utf8)
 
     // MARK: - Randomness & key helpers
@@ -144,8 +147,11 @@ enum VaultCrypto {
 
     // MARK: - Chunked streaming file encryption
 
-    /// Encrypts `sourceURL` to `destinationURL` as `"VLT1"` followed by
-    /// `[UInt32 big-endian sealedLength][AES-GCM combined chunk]` records.
+    /// Encrypts sourceURL to destinationURL in the current VLT2 format:
+    /// "VLT2" + random 16-byte file ID + [UInt32 big-endian sealedLength][AES-GCM combined]
+    /// records. Each chunk's AAD binds the file ID, the chunk index and a final-chunk flag,
+    /// so a truncated file or a chunk moved in from another file fails authentication.
+    /// A zero-byte file still gets one empty final chunk so an empty file is not just a header.
     static func encryptFile(at sourceURL: URL, to destinationURL: URL, using key: SymmetricKey) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sourceURL.path) else {
@@ -153,14 +159,24 @@ enum VaultCrypto {
         }
         try SecureFileStore.createProtectedEmptyFile(at: destinationURL)
         do {
+            let fileID = try randomBytes(count: fileIDByteCount)
             let input = try FileHandle(forReadingFrom: sourceURL)
             defer { try? input.close() }
             let output = try FileHandle(forWritingTo: destinationURL)
             defer { try? output.close() }
-            try output.write(contentsOf: fileMagic)
+            try output.write(contentsOf: fileMagicV2)
+            try output.write(contentsOf: fileID)
+
             var index: UInt64 = 0
-            while let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty {
-                let sealed = try seal(chunk, using: key, authenticating: chunkAAD(index: index))
+            var pending = try input.read(upToCount: chunkSize) ?? Data()
+            while true {
+                let next = try input.read(upToCount: chunkSize) ?? Data()
+                let isFinal = next.isEmpty
+                let sealed = try seal(
+                    pending,
+                    using: key,
+                    authenticating: chunkAADV2(fileID: fileID, index: index, isFinal: isFinal)
+                )
                 guard sealed.count <= Int(UInt32.max) else {
                     throw VaultCryptoError.sealFailed
                 }
@@ -168,6 +184,8 @@ enum VaultCrypto {
                 let lengthData = withUnsafeBytes(of: &length) { Data($0) }
                 try output.write(contentsOf: lengthData)
                 try output.write(contentsOf: sealed)
+                if isFinal { break }
+                pending = next
                 index += 1
             }
         } catch {
@@ -216,15 +234,27 @@ enum VaultCrypto {
     ) throws {
         let input = try FileHandle(forReadingFrom: sourceURL)
         defer { try? input.close() }
-        guard let magic = try readExactly(4, from: input), magic == fileMagic else {
+        guard let magic = try readExactly(4, from: input) else {
             throw VaultCryptoError.malformedFile
         }
+        if magic == fileMagicV1 {
+            try readChunksV1(from: input, using: key, consume: consume)
+        } else if magic == fileMagicV2 {
+            try readChunksV2(from: input, using: key, consume: consume)
+        } else {
+            throw VaultCryptoError.malformedFile
+        }
+    }
+
+    /// Legacy VLT1 reader kept so vaults written by older builds keep opening.
+    private static func readChunksV1(
+        from input: FileHandle,
+        using key: SymmetricKey,
+        consume: (Data) throws -> Void
+    ) throws {
         let maximumSealedLength = chunkSize + 64
         var index: UInt64 = 0
-        while true {
-            guard let lengthData = try readExactly(4, from: input) else {
-                break // Clean EOF between chunks.
-            }
+        while let lengthData = try readExactly(4, from: input) {
             guard lengthData.count == 4 else {
                 throw VaultCryptoError.malformedFile
             }
@@ -237,7 +267,7 @@ enum VaultCrypto {
             }
             let plaintext: Data
             do {
-                plaintext = try open(sealed, using: key, authenticating: chunkAAD(index: index))
+                plaintext = try open(sealed, using: key, authenticating: chunkAADV1(index: index))
             } catch {
                 throw VaultCryptoError.authenticationFailed
             }
@@ -249,7 +279,71 @@ enum VaultCrypto {
         }
     }
 
-    /// Returns exactly `count` bytes, `nil` only when zero bytes remain at a clean EOF.
+    /// VLT2 reader. Rejects truncation at a chunk boundary and any chunk that was moved in
+    /// from another file or reordered, because every chunk authenticates the file ID, its
+    /// own index and whether it is the final chunk.
+    private static func readChunksV2(
+        from input: FileHandle,
+        using key: SymmetricKey,
+        consume: (Data) throws -> Void
+    ) throws {
+        guard let fileID = try readExactly(fileIDByteCount, from: input),
+              fileID.count == fileIDByteCount else {
+            throw VaultCryptoError.malformedFile
+        }
+        let maximumSealedLength = chunkSize + 64
+        var index: UInt64 = 0
+        var sawFinal = false
+        while let lengthData = try readExactly(4, from: input) {
+            guard !sawFinal else {
+                // Extra data after the authenticated final chunk is not a valid VLT2 file.
+                throw VaultCryptoError.malformedFile
+            }
+            guard lengthData.count == 4 else {
+                throw VaultCryptoError.malformedFile
+            }
+            let length = lengthData.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            guard length > 0, Int(length) <= maximumSealedLength else {
+                throw VaultCryptoError.malformedFile
+            }
+            guard let sealed = try readExactly(Int(length), from: input), sealed.count == Int(length) else {
+                throw VaultCryptoError.malformedFile
+            }
+            if let plaintext = try? open(
+                sealed,
+                using: key,
+                authenticating: chunkAADV2(fileID: fileID, index: index, isFinal: false)
+            ) {
+                guard plaintext.count <= chunkSize else {
+                    throw VaultCryptoError.malformedFile
+                }
+                if !plaintext.isEmpty {
+                    try consume(plaintext)
+                }
+            } else if let plaintext = try? open(
+                sealed,
+                using: key,
+                authenticating: chunkAADV2(fileID: fileID, index: index, isFinal: true)
+            ) {
+                guard plaintext.count <= chunkSize else {
+                    throw VaultCryptoError.malformedFile
+                }
+                sawFinal = true
+                if !plaintext.isEmpty {
+                    try consume(plaintext)
+                }
+            } else {
+                throw VaultCryptoError.authenticationFailed
+            }
+            index += 1
+        }
+        // A clean EOF before any authenticated final chunk means the file was truncated.
+        guard sawFinal else {
+            throw VaultCryptoError.authenticationFailed
+        }
+    }
+
+    /// Returns exactly count bytes, nil only when zero bytes remain at a clean EOF.
     private static func readExactly(_ count: Int, from handle: FileHandle) throws -> Data? {
         var data = Data()
         while data.count < count {
@@ -266,9 +360,21 @@ enum VaultCrypto {
         return data
     }
 
-    private static func chunkAAD(index: UInt64) -> Data {
+    private static func chunkAADV1(index: UInt64) -> Data {
         var bigEndianIndex = index.bigEndian
         let indexData = withUnsafeBytes(of: &bigEndianIndex) { Data($0) }
-        return chunkAADPrefix + indexData
+        return chunkAADPrefixV1 + indexData
+    }
+
+    private static func chunkAADV2(fileID: Data, index: UInt64, isFinal: Bool) -> Data {
+        var bigEndianIndex = index.bigEndian
+        let finalFlag: UInt8 = isFinal ? 1 : 0
+        var aad = Data()
+        aad.reserveCapacity(chunkAADPrefixV2.count + fileID.count + 8 + 1)
+        aad.append(chunkAADPrefixV2)
+        aad.append(fileID)
+        aad.append(withUnsafeBytes(of: &bigEndianIndex) { Data($0) })
+        aad.append(finalFlag)
+        return aad
     }
 }

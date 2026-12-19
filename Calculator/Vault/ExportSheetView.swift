@@ -193,9 +193,9 @@ struct ExportSheetView: View {
         Section {
             Toggle(isOn: $stripMetadata) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("清除照片 GPS 与拍摄信息（EXIF）")
+                    Text("清除照片与视频的 GPS 和拍摄信息")
                         .font(.system(size: 14, weight: .medium))
-                    Text("仅处理 JPG / HEIC / PNG / TIFF；DNG 原片保持原样。")
+                    Text("处理 JPG / HEIC / PNG / TIFF 与 MOV / MP4 / M4V 视频；GIF / WebP / DNG 等保持原样。")
                         .font(.system(size: 11))
                         .foregroundColor(AppTheme.secondaryLabel)
                 }
@@ -204,7 +204,7 @@ struct ExportSheetView: View {
         } header: {
             Text("隐私元数据")
         } footer: {
-            Text("开启后会重新编码导出的照片并移除 GPS、设备型号、拍摄时间等 EXIF / IPTC 信息，同时保留画面方向。")
+            Text("开启后会重新编码导出的照片并重新封装导出视频，移除照片 EXIF / IPTC 与视频（含实况照片配对短片，支持 MOV / MP4 / M4V）中的 GPS、设备型号、拍摄时间等元数据，同时保留照片方向。")
         }
     }
 

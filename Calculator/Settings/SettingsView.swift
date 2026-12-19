@@ -174,10 +174,10 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             IconBadge(systemName: "eye.slash.fill", color: AppTheme.accent, size: 30)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("导出时清除照片 GPS 与 EXIF")
+                                Text("导出时清除照片与视频的 GPS 和元数据")
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundColor(AppTheme.label)
-                                Text("重新编码 JPG / HEIC / PNG / TIFF 并移除拍摄信息；DNG 原片保持原样")
+                                Text("处理 JPG / HEIC / PNG / TIFF 与 MOV / MP4 / M4V 视频；GIF / WebP / DNG 等保持原样")
                                     .font(.system(size: 11))
                                     .foregroundColor(AppTheme.secondaryLabel)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -188,7 +188,7 @@ struct SettingsView: View {
                 } header: {
                     Text("导出隐私")
                 } footer: {
-                    Text("开启后，每次导出默认剥离照片中的 GPS 经纬度、设备型号、拍摄时间等 EXIF / IPTC 元数据，同时保留画面方向。仍可在导出面板中为单次导出关闭。")
+                    Text("开启后，每次导出默认剥离照片中的 GPS 经纬度、设备型号、拍摄时间等 EXIF / IPTC 元数据，并移除普通视频（MOV / MP4 / M4V）与实况照片配对短片中的 GPS 和设备信息，同时保留照片方向。仍可在导出面板中为单次导出关闭。")
                 }
 
                 Section {

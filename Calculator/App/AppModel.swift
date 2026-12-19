@@ -159,6 +159,11 @@ final class AppModel: NSObject, ObservableObject {
         } catch {
             // Storage errors are surfaced when the user tries to unlock the vault.
         }
+        let decoyRoot = VaultPaths(profile: .decoy).root
+        if FileManager.default.fileExists(atPath: decoyRoot.path) {
+            // Keep an existing decoy vault out of backups even before it is next unlocked.
+            try? SecureFileStore.excludeFromBackup(at: decoyRoot)
+        }
         SecureFileStore.removeContents(of: paths.exportTempDirectory)
         SecureFileStore.removeContents(of: VaultPaths(profile: .decoy).exportTempDirectory)
 
@@ -330,6 +335,10 @@ final class AppModel: NSObject, ObservableObject {
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
         vaultEpoch = UUID()
         let epoch = vaultEpoch
+        // Queue transient cleanup before the vault becomes visible. The repository's serial
+        // queue runs it before any viewer or import work started from the new session, so a
+        // late timer can never delete files those tasks are using.
+        repository.cleanupTransientDirectories()
         alert = nil
         calculatorHasActiveInput = false
         screen = .vault
@@ -337,10 +346,6 @@ final class AppModel: NSObject, ObservableObject {
         restoreScreenBrightness()
         exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
-            self.repository.cleanupTransientDirectories()
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
             // A camera drain from a previous exit may still be finishing or encrypting.
@@ -403,22 +408,74 @@ final class AppModel: NSObject, ObservableObject {
         passwords.isStoredExportPasswordUnsupported()
     }
 
-    func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
+    /// Re-wraps the vault master key under a new password off the main thread (PBKDF2 is
+    /// intentionally expensive). completion is delivered on the main queue.
+    func changeGalleryPassword(
+        oldPassword: String,
+        newPassword: String,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
         let profile = currentProfile
-        try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword, profile: profile)
-        isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword(profile: profile)
-        isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: profile)
+        let service = passwords
+        passwordWorkQueue.async { [weak self] in
+            let result: Result<Void, Error>
+            do {
+                try service.changeGalleryPassword(
+                    oldPassword: oldPassword,
+                    newPassword: newPassword,
+                    profile: profile
+                )
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    completion(result)
+                    return
+                }
+                if case .success = result {
+                    self.isDefaultGalleryPassword = service.isUsingGalleryDefaultPassword(profile: profile)
+                    self.isLegacyGalleryPassword = service.isUsingLegacyGalleryPasswordFormat(profile: profile)
+                }
+                completion(result)
+            }
+        }
     }
 
     /// The export password item is shared by both vault profiles; the change is authorized
-    /// with the unlock password of the vault the user is currently in.
-    func changeExportPassword(galleryPassword: String, newPassword: String) throws {
-        try passwords.changeExportPassword(
-            galleryPassword: galleryPassword,
-            newPassword: newPassword,
-            profile: currentProfile
-        )
-        isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+    /// with the unlock password of the vault the user is currently in. Runs off the main
+    /// thread and delivers completion on the main queue.
+    func changeExportPassword(
+        galleryPassword: String,
+        newPassword: String,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        let profile = currentProfile
+        let service = passwords
+        passwordWorkQueue.async { [weak self] in
+            let result: Result<Void, Error>
+            do {
+                try service.changeExportPassword(
+                    galleryPassword: galleryPassword,
+                    newPassword: newPassword,
+                    profile: profile
+                )
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    completion(result)
+                    return
+                }
+                if case .success = result {
+                    self.isDefaultExportPassword = service.isUsingDefaultExportPassword()
+                }
+                completion(result)
+            }
+        }
     }
 
     var isDecoySession: Bool { currentProfile == .decoy }
@@ -555,7 +612,9 @@ final class AppModel: NSObject, ObservableObject {
         // alive past protected-data loss. Erase deferred shares first so they cannot block
         // the post-save termination decision.
         deferredShares.removeAll()
-        let allowExit = settings.terminateOnLock && !hasActiveShareSheet
+        // Device lock is an immediate-erase boundary: hardLock clears the share request and
+        // cancels the export right away, so an active share sheet must not block termination.
+        let allowExit = settings.terminateOnLock
         if !allowExit {
             shouldTerminateAfterLockDrain = false
         }
@@ -1364,6 +1423,11 @@ final class AppModel: NSObject, ObservableObject {
 
                 if Task.isCancelled { break }
                 self.postDocumentImportProgress(epoch: epoch, fraction: base + step * 0.5, message: "正在加密保存“\(prepared.displayName)”…")
+                // Files-app imports keep the capture time stored in their own metadata.
+                let capturedAt = await MediaCaptureDateReader.captureDate(
+                    for: prepared.stagedURL,
+                    kind: prepared.kind
+                )
                 do {
                     let item: VaultItem = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<VaultItem, Error>) in
                         self.repository.importFileAsync(
@@ -1373,7 +1437,7 @@ final class AppModel: NSObject, ObservableObject {
                             source: .fileImport,
                             folderID: nil,
                             lensTag: nil,
-                            recordedAt: Date(),
+                            recordedAt: capturedAt ?? Date(),
                             expectedProfile: profile
                         ) { result in
                             continuation.resume(with: result)

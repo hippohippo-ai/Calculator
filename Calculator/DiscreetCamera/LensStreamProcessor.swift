@@ -85,6 +85,12 @@ final class LensStreamProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 DispatchQueue.main.async { self.onRecordingStartFailed?(.recordingFailed("录像已在运行。")) }
                 return
             }
+            // A Live companion clip from a just-taken photo must not keep encoding alongside
+            // the main recording (four concurrent writers with two lenses). Finish it now so
+            // the still photo is delivered with its short clip instead of failing.
+            if self.liveRecorder != nil {
+                self.finishLiveRecorderIfCurrent()
+            }
             guard let buffer = self.latestPixelBuffer else {
                 DispatchQueue.main.async { self.onRecordingStartFailed?(.notReady) }
                 return

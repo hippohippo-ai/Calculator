@@ -153,9 +153,17 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
     }
 
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        let isUnzoomed = zoomScale <= minimumZoomScale + 0.01
         switch recognizer.state {
         case .began:
+            // While zoomed in, a slow drag inspects the enlarged photo; it must not start
+            // the unzoomed Live clip player over the picture.
+            guard isUnzoomed else { return }
             onLongPressChanged?(true)
+        case .changed:
+            if !isUnzoomed {
+                onLongPressChanged?(false)
+            }
         case .ended, .cancelled, .failed:
             onLongPressChanged?(false)
         default:

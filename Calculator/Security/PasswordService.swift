@@ -192,9 +192,17 @@ final class PasswordService {
         return true
     }
 
-    /// Creates the independent export password item (factory default) when none exists.
+    /// Creates the independent export password item (factory default) only when the
+    /// Keychain confirms the item is missing. A transient read failure throws instead of
+    /// overwriting a user-chosen export password with the factory default.
     func bootstrapExportPasswordIfNeeded() throws {
-        if KeychainStore.data(for: Self.exportPasswordAccount) == nil {
+        let existing: Data?
+        do {
+            existing = try KeychainStore.dataIfPresent(for: Self.exportPasswordAccount)
+        } catch {
+            throw PasswordServiceError.keychainFailure(error.localizedDescription)
+        }
+        if existing == nil {
             guard let defaultPassword = PasswordPolicy.defaultExportPassword else {
                 throw PasswordServiceError.notInitialized
             }
@@ -204,29 +212,35 @@ final class PasswordService {
 
     // MARK: - Gallery password
 
-    /// Returns the unwrapped vault master key when the primary password is correct.
-    /// Throws `.incorrectPassword` for any wrong candidate; callers must not expose the difference.
-    func unlockGalleryMasterKey(with password: String) throws -> SymmetricKey {
-        guard let envelope = try loadGalleryEnvelope() else {
-            throw PasswordServiceError.notInitialized
-        }
-        guard isPasswordFormatValid(password, for: envelope) else {
-            throw PasswordServiceError.incorrectPassword
-        }
-        return try openMasterKey(envelope: envelope, password: password)
-    }
-
-    /// Matches the typed sequence against the primary vault first, then the decoy vault.
-    /// Both use the same silent failure so the calculator never reveals which vault exists.
+    /// Matches the typed sequence against the primary and decoy vaults. Both envelopes are
+    /// evaluated before returning so a decoy password and a wrong password always run the
+    /// same KDF work, and both use the same silent failure so the calculator never reveals
+    /// which vault exists.
     func unlockAnyVault(with candidate: String) throws -> UnlockedVaultAccess {
-        if let primaryEnvelope = try loadEnvelope(account: VaultProfile.primary.envelopeAccount),
-           isPasswordFormatValid(candidate, for: primaryEnvelope),
-           let primaryKey = try? openMasterKey(envelope: primaryEnvelope, password: candidate) {
+        let primaryEnvelope = try loadEnvelope(account: VaultProfile.primary.envelopeAccount)
+        // A damaged or temporarily unreadable decoy envelope must never lock the primary
+        // vault; only an actually readable decoy contributes a candidate key.
+        let decoyEnvelope: VaultKeyEnvelope?
+        do {
+            decoyEnvelope = try loadEnvelope(account: VaultProfile.decoy.envelopeAccount)
+        } catch {
+            decoyEnvelope = nil
+        }
+
+        var primaryKey: SymmetricKey?
+        if let primaryEnvelope = primaryEnvelope,
+           isPasswordFormatValid(candidate, for: primaryEnvelope) {
+            primaryKey = try? openMasterKey(envelope: primaryEnvelope, password: candidate)
+        }
+        var decoyKey: SymmetricKey?
+        if let decoyEnvelope = decoyEnvelope,
+           isPasswordFormatValid(candidate, for: decoyEnvelope) {
+            decoyKey = try? openMasterKey(envelope: decoyEnvelope, password: candidate)
+        }
+        if let primaryKey = primaryKey {
             return UnlockedVaultAccess(profile: .primary, masterKey: primaryKey)
         }
-        if let decoyEnvelope = try loadEnvelope(account: VaultProfile.decoy.envelopeAccount),
-           isPasswordFormatValid(candidate, for: decoyEnvelope),
-           let decoyKey = try? openMasterKey(envelope: decoyEnvelope, password: candidate) {
+        if let decoyKey = decoyKey {
             return UnlockedVaultAccess(profile: .decoy, masterKey: decoyKey)
         }
         throw PasswordServiceError.incorrectPassword
@@ -299,8 +313,20 @@ final class PasswordService {
 
     // MARK: - Decoy vault
 
+    /// Strict existence check: returns false only when the Keychain confirms there is no
+    /// decoy envelope. A transient read failure throws instead of looking like "not configured".
+    func decoyVaultExists() throws -> Bool {
+        do {
+            return try KeychainStore.dataIfPresent(for: VaultProfile.decoy.envelopeAccount) != nil
+        } catch {
+            throw PasswordServiceError.keychainFailure(error.localizedDescription)
+        }
+    }
+
+    /// UI-facing status only. Every decision that writes or deletes uses the throwing
+    /// decoyVaultExists() check instead.
     var hasDecoyVaultConfigured: Bool {
-        KeychainStore.data(for: VaultProfile.decoy.envelopeAccount) != nil
+        (try? decoyVaultExists()) ?? false
     }
 
     /// Creates the independent decoy vault envelope after verifying the primary password.
@@ -315,7 +341,9 @@ final class PasswordService {
         guard !verifyGalleryPassword(decoyPassword, profile: .primary) else {
             throw PasswordServiceError.cryptoFailure("诱饵密码不能与主图库解锁密码相同。")
         }
-        guard !hasDecoyVaultConfigured else {
+        // A transient Keychain failure must throw here, never fall through and overwrite an
+        // existing decoy envelope (which would make the old decoy data unreadable forever).
+        guard try !decoyVaultExists() else {
             throw PasswordServiceError.cryptoFailure("诱饵图库已存在，请先停用后再重新设置。")
         }
         let envelope = try makeEnvelope(password: decoyPassword, isUsingDefaultPassword: false)
@@ -332,7 +360,13 @@ final class PasswordService {
     // MARK: - Export password (completely independent)
 
     func currentExportPassword() throws -> String {
-        guard let data = KeychainStore.data(for: Self.exportPasswordAccount),
+        let data: Data?
+        do {
+            data = try KeychainStore.dataIfPresent(for: Self.exportPasswordAccount)
+        } catch {
+            throw PasswordServiceError.keychainFailure(error.localizedDescription)
+        }
+        guard let data = data,
               let password = String(data: data, encoding: .utf8),
               PasswordPolicy.isValidExportPassword(password) else {
             throw PasswordServiceError.notInitialized
@@ -343,13 +377,15 @@ final class PasswordService {
     /// True when an export password item exists but breaks the current character rules
     /// (for example, a legacy password with spaces, Chinese or full-width characters).
     func isStoredExportPasswordUnsupported() -> Bool {
-        guard let data = KeychainStore.data(for: Self.exportPasswordAccount) else { return false }
+        guard let data = try? KeychainStore.dataIfPresent(for: Self.exportPasswordAccount) else {
+            return false
+        }
         guard let password = String(data: data, encoding: .utf8) else { return true }
         return !PasswordPolicy.isValidExportPassword(password)
     }
 
     func isUsingDefaultExportPassword() -> Bool {
-        guard let data = KeychainStore.data(for: Self.exportPasswordAccount),
+        guard let data = try? KeychainStore.dataIfPresent(for: Self.exportPasswordAccount),
               let password = String(data: data, encoding: .utf8),
               let defaultPassword = PasswordPolicy.defaultExportPassword else {
             return false
@@ -389,7 +425,13 @@ final class PasswordService {
     }
 
     private func loadEnvelope(account: String) throws -> VaultKeyEnvelope? {
-        guard let data = KeychainStore.data(for: account) else { return nil }
+        let data: Data?
+        do {
+            data = try KeychainStore.dataIfPresent(for: account)
+        } catch {
+            throw PasswordServiceError.keychainFailure(error.localizedDescription)
+        }
+        guard let data = data else { return nil }
         do {
             return try JSONDecoder().decode(VaultKeyEnvelope.self, from: data)
         } catch {

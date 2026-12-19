@@ -111,10 +111,14 @@ enum ZipArchiveWriter {
                 if shouldCancel() {
                     throw ZipArchiveWriteError.cancelled
                 }
+                let fileExtension = entry.url.pathExtension.lowercased()
+                let storesUncompressed = ArchiveCompressionPolicy.incompressibleExtensions
+                    .contains(fileExtension)
+                let level: Int32 = storesUncompressed ? 0 : -1
                 guard archive.writeFile(
                     atPath: entry.url.path,
                     withFileName: entry.relativePath,
-                    compressionLevel: -1,
+                    compressionLevel: level,
                     password: password,
                     aes: password != nil
                 ) else {

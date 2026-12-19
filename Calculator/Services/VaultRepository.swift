@@ -306,7 +306,7 @@ final class VaultRepository: ObservableObject {
                 source: .camera,
                 folderID: nil,
                 lensTag: lens?.shortTag,
-                recordedAt: Date(),
+                recordedAt: MediaCaptureDateReader.fileDateFallback(url) ?? Date(),
                 liveVideoURL: liveVideoURL
             )
             try? fm.removeItem(at: url)

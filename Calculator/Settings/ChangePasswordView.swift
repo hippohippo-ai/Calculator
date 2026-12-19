@@ -328,6 +328,7 @@ struct ChangePasswordView: View {
     }
 
     private func submit() {
+        guard !isSubmitting else { return }
         errorMessage = nil
         successMessage = nil
 
@@ -348,34 +349,43 @@ struct ChangePasswordView: View {
             return
         }
 
-        focusedField = nil
-        isSubmitting = true
-        defer { isSubmitting = false }
-
         switch kind {
         case .gallery:
             guard PasswordPolicy.isValidGalleryPassword(newPassword) else {
                 errorMessage = "新图库解锁密码必须为 6 位，由数字和运算符（+ − × ÷）组成。"
                 return
             }
-            do {
-                try appModel.changeGalleryPassword(oldPassword: authPassword, newPassword: newPassword)
-                handleSuccess("图库解锁密码已修改为新的 6 位密码。下次解锁请使用新密码；导出密码保持不变。")
-            } catch {
-                errorMessage = errorText(error)
+            focusedField = nil
+            isSubmitting = true
+            appModel.changeGalleryPassword(oldPassword: authPassword, newPassword: newPassword) { result in
+                isSubmitting = false
+                switch result {
+                case .success:
+                    handleSuccess("图库解锁密码已修改为新的 6 位密码。下次解锁请使用新密码；导出密码保持不变。")
+                case .failure(let error):
+                    errorMessage = errorText(error)
+                }
             }
         case .export:
             guard PasswordPolicy.isValidExportPassword(newPassword) else {
                 errorMessage = "新导出密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
                 return
             }
-            do {
-                try appModel.changeExportPassword(galleryPassword: authPassword, newPassword: newPassword)
-                handleSuccess("导出密码已修改。之后加密导出将默认使用新密码；图库解锁密码保持不变。")
-            } catch PasswordServiceError.newPasswordMatchesOld {
-                errorMessage = "新导出密码不能与原导出密码相同。"
-            } catch {
-                errorMessage = errorText(error)
+            focusedField = nil
+            isSubmitting = true
+            appModel.changeExportPassword(galleryPassword: authPassword, newPassword: newPassword) { result in
+                isSubmitting = false
+                switch result {
+                case .success:
+                    handleSuccess("导出密码已修改。之后加密导出将默认使用新密码；图库解锁密码保持不变。")
+                case .failure(let error):
+                    if let passwordError = error as? PasswordServiceError,
+                       passwordError == .newPasswordMatchesOld {
+                        errorMessage = "新导出密码不能与原导出密码相同。"
+                    } else {
+                        errorMessage = errorText(error)
+                    }
+                }
             }
         }
     }

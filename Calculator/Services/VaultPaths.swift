@@ -57,6 +57,9 @@ struct VaultPaths {
     /// camera files from an interrupted background transition can be recovered on next unlock.
     func prepare() throws {
         try SecureFileStore.createDirectory(at: root)
+        // Keep the whole vault tree (including plaintext camera/export work files left by an
+        // interrupted background transition) out of iCloud and Finder/iTunes backups.
+        try SecureFileStore.excludeFromBackup(at: root)
         try SecureFileStore.createDirectory(at: filesDirectory)
         try SecureFileStore.createDirectory(at: thumbnailsDirectory)
         try SecureFileStore.createDirectory(at: cameraWorkDirectory)

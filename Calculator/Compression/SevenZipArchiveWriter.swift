@@ -59,6 +59,32 @@ private final class SevenZipProgressBridge: NSObject, EncoderDelegate {
 /// Creates a 7z archive with LZMA2 compression, encrypted content and an encrypted header.
 /// Without the password, neither file names nor directory structure can be read.
 enum SevenZipArchiveWriter {
+    /// True when every file in the staging tree is already compressed media. In that case
+    /// solid compression is disabled and the level is set to 0 so the encoder spends its
+    /// time on AES instead of deflating incompressible data.
+    private static func containsOnlyIncompressibleFiles(in directory: URL) -> Bool {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
+            return false
+        }
+        var sawFile = false
+        for case let url as URL in enumerator {
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDirectory { continue }
+            sawFile = true
+            let fileExtension = url.pathExtension.lowercased()
+            if !ArchiveCompressionPolicy.incompressibleExtensions.contains(fileExtension) {
+                return false
+            }
+        }
+        return sawFile
+    }
+
     static func write(
         stagingDirectory: URL,
         archiveURL: URL,
@@ -91,8 +117,9 @@ enum SevenZipArchiveWriter {
             try encoder.setShouldEncryptHeader(true)
             try encoder.setShouldCompressHeader(true)
             try encoder.setShouldCompressHeaderFull(true)
-            try encoder.setShouldCreateSolidArchive(true)
-            try encoder.setCompressionLevel(5)
+            let onlyIncompressibleMedia = containsOnlyIncompressibleFiles(in: stagingDirectory)
+            try encoder.setShouldCreateSolidArchive(!onlyIncompressibleMedia)
+            try encoder.setCompressionLevel(onlyIncompressibleMedia ? 0 : 5)
             // Keep archive metadata minimal: no creation/access/modification timestamps.
             try encoder.setShouldStoreCreationTime(false)
             try encoder.setShouldStoreAccessTime(false)

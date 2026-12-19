@@ -1,5 +1,16 @@
 import Foundation
 
+/// Shared compression policy for exported archives.
+enum ArchiveCompressionPolicy {
+    /// Media and archive formats that are already compressed. They are stored without
+    /// deflation; AES/7z encryption still applies to every file.
+    static let incompressibleExtensions: Set<String> = [
+        "jpg", "jpeg", "jpe", "heic", "heif", "png", "gif", "webp", "avif",
+        "mp4", "mov", "m4v", "mkv", "avi", "wmv", "flv", "webm",
+        "mp3", "m4a", "aac", "flac", "zip", "7z", "rar", "gz"
+    ]
+}
+
 /// Builds the archive tree for the current selection.
 ///
 /// Layout:

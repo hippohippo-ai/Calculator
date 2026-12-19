@@ -144,6 +144,12 @@ struct PhotoEditorView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 10) {
+            if item.isLivePhoto {
+                Text("保存编辑后将暂时隐藏实况播放，可在菜单中“恢复原图”重新播放")
+                    .font(.system(size: 11))
+                    .foregroundColor(AppTheme.warning.opacity(0.9))
+                    .multilineTextAlignment(.center)
+            }
             Text("拖动四角裁剪 · 点击旋转按钮旋转 90°")
                 .font(.system(size: 11))
                 .foregroundColor(.white.opacity(0.55))
@@ -240,9 +246,11 @@ struct PhotoEditorView: View {
 
     private func rotate(by turns: Int) {
         guard let previewSource = displaySource, !isSaving else { return }
+        let step = ((turns % 4) + 4) % 4
         let normalized = ((quarterTurns + turns) % 4 + 4) % 4
         quarterTurns = normalized
-        cropRect = fullCropRect
+        // Keep the crop region anchored to the same part of the picture while rotating.
+        cropRect = PhotoEditRenderer.rotateUnitRect(cropRect, clockwiseQuarterTurns: step)
         rotateGeneration += 1
         let generation = rotateGeneration
         DispatchQueue.global(qos: .userInitiated).async {
@@ -268,18 +276,29 @@ struct PhotoEditorView: View {
         let turns = quarterTurns
         let crop = cropRect
         let originalExtension = (item.originalName as NSString).pathExtension.lowercased()
-        let lossless = originalExtension == "tif" || originalExtension == "tiff"
         let itemID = item.id
         // Full-resolution rotation, cropping and encoding run off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
             let payload: (data: Data, fileExtension: String)? = autoreleasepool { () -> (data: Data, fileExtension: String)? in
                 let rendered = PhotoEditRenderer.render(image: source, quarterTurns: turns, unitCropRect: crop)
-                if lossless {
+                switch originalExtension {
+                case "tif", "tiff":
                     guard let data = PhotoEditRenderer.tiffData(from: rendered) else { return nil }
                     return (data, "tiff")
+                case "png":
+                    // Keep PNG lossless with its alpha channel intact.
+                    guard let data = rendered.pngData() else { return nil }
+                    return (data, "png")
+                case "heic", "heif":
+                    if let data = PhotoEditRenderer.heicData(from: rendered, quality: 0.92) {
+                        return (data, "heic")
+                    }
+                    guard let fallback = rendered.jpegData(compressionQuality: 0.95) else { return nil }
+                    return (fallback, "jpg")
+                default:
+                    guard let data = rendered.jpegData(compressionQuality: 0.95) else { return nil }
+                    return (data, "jpg")
                 }
-                guard let data = rendered.jpegData(compressionQuality: 0.95) else { return nil }
-                return (data, "jpg")
             }
             DispatchQueue.main.async {
                 guard let payload = payload else {
@@ -421,6 +440,37 @@ enum PhotoEditRenderer {
             width: fitted.width,
             height: fitted.height
         )
+    }
+
+    /// Maps a unit crop rectangle (origin top-left) through the same clockwise 90-degree
+    /// rotation applied to the image so the crop stays on the same part of the picture.
+    static func rotateUnitRect(_ rect: CGRect, clockwiseQuarterTurns turns: Int) -> CGRect {
+        var r = rect.standardized
+        let steps = ((turns % 4) + 4) % 4
+        for _ in 0..<steps {
+            let minX = 1.0 - r.maxY
+            let minY = r.minX
+            r = CGRect(x: minX, y: minY, width: r.height, height: r.width)
+        }
+        return r
+    }
+
+    static func heicData(from image: UIImage, quality: Double = 0.92) -> Data? {
+        let base = normalized(image)
+        guard let cgImage = base.cgImage else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            UTType.heic.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
     }
 
     static func tiffData(from image: UIImage) -> Data? {

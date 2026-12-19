@@ -65,6 +65,9 @@ enum PhotoLibraryImportService {
             if Task.isCancelled { break }
 
             let kind = FileClassifier.classify(fileExtension: stagedCopy.fileURL.pathExtension)
+            // Read the real capture time from EXIF / movie metadata (no library permission
+            // needed). Provider temp files and Live Photo resources carry no usable date.
+            let capturedAt = await MediaCaptureDateReader.captureDate(for: stagedCopy.fileURL, kind: kind)
             report(progress, base + step * 0.4, "正在加密保存第 \(index + 1)/\(total) 个项目…")
             do {
                 let item = try await importViaRepository(
@@ -74,7 +77,7 @@ enum PhotoLibraryImportService {
                     originalName: stagedCopy.displayName,
                     mediaKind: kind,
                     lensTag: nil,
-                    recordedAt: stagedCopy.creationDate ?? Date(),
+                    recordedAt: capturedAt ?? stagedCopy.creationDate ?? Date(),
                     expectedProfile: profile
                 )
                 importedItems.append(item)

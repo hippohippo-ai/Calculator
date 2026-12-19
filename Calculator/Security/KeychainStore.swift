@@ -30,10 +30,6 @@ enum KeychainStore {
         }
     }
 
-    static func data(for account: String) -> Data? {
-        try? dataIfPresent(for: account)
-    }
-
     /// Returns the stored data, `nil` when no item exists, and throws for any other
     /// Keychain failure so callers can distinguish a missing item from a transient error.
     static func dataIfPresent(for account: String) throws -> Data? {

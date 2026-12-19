@@ -188,12 +188,26 @@ final class ArchiveExporter {
                         let failedName = (entry.archivePath as NSString).lastPathComponent
                         throw ArchiveExportError.filesystem("解密“\(failedName)”失败：\(error.localizedDescription)")
                     }
-                    if stripPhotoMetadata,
-                       entry.item.mediaKind == .photo,
-                       entry.encryptedFileNameOverride == nil {
-                        guard ExifSanitizer.sanitizeInPlaceIfSupported(at: fileURL) else {
-                            let failedName = (entry.archivePath as NSString).lastPathComponent
-                            throw ArchiveExportError.filesystem("清除“\(failedName)”的照片元数据失败，已取消导出。")
+                    if stripPhotoMetadata {
+                        let failedName = (entry.archivePath as NSString).lastPathComponent
+                        if entry.encryptedFileNameOverride != nil || entry.item.mediaKind == .video {
+                            // Live Photo companion clips and ordinary videos are re-muxed
+                            // without location/device metadata so the photo's clean EXIF
+                            // cannot be undone by the paired .mov/.mp4 next to it.
+                            let sanitized = VideoMetadataSanitizer.sanitizeInPlaceIfSupported(
+                                at: fileURL,
+                                shouldCancel: { self.isCancelled(sessionID: sessionID) }
+                            )
+                            guard sanitized else {
+                                if self.isCancelled(sessionID: sessionID) {
+                                    throw ArchiveExportError.cancelled
+                                }
+                                throw ArchiveExportError.filesystem("清除“\(failedName)”的视频元数据失败，已取消导出。")
+                            }
+                        } else if entry.item.mediaKind == .photo {
+                            guard ExifSanitizer.sanitizeInPlaceIfSupported(at: fileURL) else {
+                                throw ArchiveExportError.filesystem("清除“\(failedName)”的照片元数据失败，已取消导出。")
+                            }
                         }
                     }
                     let fraction = totalFiles > 0
