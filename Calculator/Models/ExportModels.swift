@@ -92,6 +92,9 @@ struct AppAlert: Identifiable {
     let primaryAction: (() -> Void)?
     let secondaryTitle: String?
     let isDestructive: Bool
+    /// Seconds to keep the alert on screen before it closes by itself.
+    /// `nil` leaves the alert open until the user taps a button.
+    let autoDismissDelay: TimeInterval?
 
     init(
         title: String,
@@ -99,7 +102,8 @@ struct AppAlert: Identifiable {
         primaryTitle: String? = "好",
         primaryAction: (() -> Void)? = nil,
         secondaryTitle: String? = nil,
-        isDestructive: Bool = false
+        isDestructive: Bool = false,
+        autoDismissDelay: TimeInterval? = nil
     ) {
         self.title = title
         self.message = message
@@ -107,6 +111,7 @@ struct AppAlert: Identifiable {
         self.primaryAction = primaryAction
         self.secondaryTitle = secondaryTitle
         self.isDestructive = isDestructive
+        self.autoDismissDelay = autoDismissDelay
     }
 
     var swiftUIAlert: Alert {

@@ -33,7 +33,11 @@ final class AppModel: NSObject, ObservableObject {
     @Published private(set) var importProgress: ImportProgressInfo?
     @Published private(set) var exportProgress: ExportProgressInfo?
     @Published var shareRequest: ExportShareRequest?
-    @Published var alert: AppAlert?
+    /// Alert currently on screen. Assigning a new value replaces any previous alert and
+    /// restarts the auto-dismiss timer when the new alert asks for one.
+    @Published var alert: AppAlert? {
+        didSet { scheduleAlertAutoDismiss() }
+    }
     @Published var categoryFocusRequest: CategoryFocusRequest?
     /// True from the moment the user exits the camera until saves/teardown complete.
     @Published private(set) var isStoppingCamera = false
@@ -53,6 +57,10 @@ final class AppModel: NSObject, ObservableObject {
 
     private var importTask: Task<Void, Never>?
     private var exportCancelled = false
+    private var alertAutoDismissWorkItem: DispatchWorkItem?
+    /// Alert raised while the app was still inactive (a system prompt was closing). It is
+    /// shown once the app is active again.
+    private var pendingAlertAfterActivation: (epoch: UUID, screen: Screen, alert: AppAlert)?
     /// Export sessions whose share sheet was dismissed by backgrounding. Their temp
     /// directories are erased after a short grace period so an external share target can
     /// finish reading the archive, while `finishShare` and unlock cleanup must not erase
@@ -310,7 +318,7 @@ final class AppModel: NSObject, ObservableObject {
         } catch {
             // The password was correct but storage failed. Do not misreport it as a wrong
             // password; show a neutral storage error and leave the calculator usable.
-            alert = AppAlert(title: "无法打开图库", message: error.localizedDescription)
+            presentAlertWhenActive(AppAlert(title: "无法打开图库", message: error.localizedDescription))
             return
         }
         cameraService.updatePaths(VaultPaths(profile: access.profile))
@@ -547,6 +555,12 @@ final class AppModel: NSObject, ObservableObject {
         shouldTerminateAfterLockDrain = false
         PrivacyShield.shared.hide()
         isCovered = false
+        // System prompts (photo deletion, camera permission, Face ID) can finish while the
+        // app is still inactive. Show the held alert only now.
+        if let pending = pendingAlertAfterActivation {
+            pendingAlertAfterActivation = nil
+            scheduleAlertDelivery(pending.alert, epoch: pending.epoch, screen: pending.screen)
+        }
         // A guarded system sheet (for example the camera permission prompt) can keep the
         // camera screen alive while the app is inactive; dim again when it becomes active.
         if screen == .camera, !isStoppingCamera {
@@ -590,6 +604,7 @@ final class AppModel: NSObject, ObservableObject {
         importTask?.cancel()
         importTask = nil
         alert = nil
+        pendingAlertAfterActivation = nil
         if !keepActiveShare {
             shareRequest = nil
             exportProgress = nil
@@ -984,7 +999,7 @@ final class AppModel: NSObject, ObservableObject {
                 self.calculatorHasActiveInput = false
                 self.calculatorResetID = UUID()
                 self.screen = .calculator
-                self.alert = AppAlert(title: "隐蔽相机", message: message)
+                self.presentAlertWhenActive(AppAlert(title: "隐蔽相机", message: message))
             }
         }
     }
@@ -1174,6 +1189,53 @@ final class AppModel: NSObject, ObservableObject {
         )
     }
 
+    /// Closes an alert by itself after `autoDismissDelay`. Replacing or dismissing the
+    /// alert cancels the timer.
+    private func scheduleAlertAutoDismiss() {
+        alertAutoDismissWorkItem?.cancel()
+        alertAutoDismissWorkItem = nil
+        guard let alert = alert, let delay = alert.autoDismissDelay else { return }
+        let id = alert.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.alert?.id == id else { return }
+            self.alert = nil
+        }
+        alertAutoDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Shows an alert only after the app is active and any system sheet has finished
+    /// closing. Completion handlers for system prompts (photo deletion, camera permission,
+    /// Face ID) can run while the app is still inactive; an alert raised then has a dim,
+    /// untappable button. While active, the short delay avoids racing a sheet's dismissal.
+    func presentAlertWhenActive(_ newAlert: AppAlert) {
+        let epoch = vaultEpoch
+        let targetScreen = screen
+        if UIApplication.shared.applicationState == .active {
+            scheduleAlertDelivery(newAlert, epoch: epoch, screen: targetScreen)
+        } else {
+            pendingAlertAfterActivation = (epoch, targetScreen, newAlert)
+        }
+    }
+
+    /// Lets the system sheet finish its dismissal animation before showing the alert, if
+    /// the session and screen are unchanged.
+    private func scheduleAlertDelivery(_ newAlert: AppAlert, epoch: UUID, screen targetScreen: Screen) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self else { return }
+            guard self.screen == targetScreen, self.vaultEpoch == epoch else { return }
+            guard UIApplication.shared.applicationState == .active else {
+                // Inactive again while waiting: hold the alert for the next activation.
+                if self.pendingAlertAfterActivation == nil {
+                    self.pendingAlertAfterActivation = (epoch, targetScreen, newAlert)
+                }
+                return
+            }
+            guard self.alert == nil else { return }
+            self.alert = newAlert
+        }
+    }
+
     private func deletePhotoLibraryAssets(identifiers: [String]) {
         guard !identifiers.isEmpty else { return }
         let epoch = vaultEpoch
@@ -1189,10 +1251,10 @@ final class AppModel: NSObject, ObservableObject {
                 guard status == .authorized || status == .limited else {
                     SystemUIGuard.shared.end(token)
                     guard self.vaultEpoch == epoch else { return }
-                    self.alert = AppAlert(
+                    self.presentAlertWhenActive(AppAlert(
                         title: "无法删除原文件",
                         message: "未获得相册读写权限，系统相册中的原文件仍保留。已导入的加密副本不受影响。"
-                    )
+                    ))
                     return
                 }
                 self.performPhotoDeletion(identifiers: identifiers, guardToken: token, epoch: epoch)
@@ -1205,7 +1267,7 @@ final class AppModel: NSObject, ObservableObject {
         guard assets.count > 0 else {
             SystemUIGuard.shared.end(guardToken)
             if vaultEpoch == epoch {
-                alert = AppAlert(title: "未找到原文件", message: "这些项目可能已从系统相册中删除。已导入的加密副本不受影响。")
+                presentAlertWhenActive(AppAlert(title: "未找到原文件", message: "这些项目可能已从系统相册中删除。已导入的加密副本不受影响。"))
             }
             return
         }
@@ -1218,28 +1280,29 @@ final class AppModel: NSObject, ObservableObject {
                 guard let self = self, self.vaultEpoch == epoch else { return }
                 let count = assets.count
                 if success {
-                    self.alert = AppAlert(
+                    self.presentAlertWhenActive(AppAlert(
                         title: "已删除原文件",
-                        message: "已从系统相册删除 \(count) 个原文件，加密图库中的副本保持不变。"
-                    )
+                        message: "已从系统相册删除 \(count) 个原文件，加密图库中的副本保持不变。",
+                        autoDismissDelay: 1.0
+                    ))
                 } else if let error = error {
                     let nsError = error as NSError
                     if nsError.domain == "PHPhotosErrorDomain" && nsError.code == 3072 {
-                        self.alert = AppAlert(
+                        self.presentAlertWhenActive(AppAlert(
                             title: "已取消删除",
                             message: "系统相册中的原文件未被删除，加密图库中的副本不受影响。"
-                        )
+                        ))
                     } else {
-                        self.alert = AppAlert(
+                        self.presentAlertWhenActive(AppAlert(
                             title: "无法删除原文件",
                             message: "系统未能删除相册原文件：\(error.localizedDescription)\n加密图库中的副本不受影响，你可以稍后在系统相册中手动删除。"
-                        )
+                        ))
                     }
                 } else {
-                    self.alert = AppAlert(
+                    self.presentAlertWhenActive(AppAlert(
                         title: "已取消删除",
                         message: "系统相册中的原文件未被删除，加密图库中的副本不受影响。"
-                    )
+                    ))
                 }
             }
         })

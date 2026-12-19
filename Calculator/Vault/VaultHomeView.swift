@@ -1249,20 +1249,21 @@ struct VaultHomeView: View {
                 return !["vlt", "vltthumb"].contains(ext) && !url.lastPathComponent.isEmpty
             }
             if filtered.isEmpty {
-                appModel.alert = AppAlert(
+                // Let the document picker finish closing before the alert appears.
+                appModel.presentAlertWhenActive(AppAlert(
                     title: "无法导入",
                     message: "没有可导入的文件。图库自身的加密数据文件（.vlt / .vltthumb）不能作为导入来源。"
-                )
+                ))
             } else {
                 appModel.startDocumentImport(urls: filtered)
             }
         case .failure(let error):
             let nsError = error as NSError
             if nsError.code == NSUserCancelledError { return }
-            appModel.alert = AppAlert(
+            appModel.presentAlertWhenActive(AppAlert(
                 title: "无法读取所选文件",
                 message: error.localizedDescription
-            )
+            ))
         }
     }
 
