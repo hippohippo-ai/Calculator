@@ -33,9 +33,17 @@ enum VideoMetadataSanitizer {
         ) else {
             return false
         }
-        // Passthrough output must use a container the session supports for this asset.
-        // The .m4v container belongs to the MP4 family, so any of these choices is safe.
-        let candidates: [AVFileType] = ext == "mov" ? [.mov, .mp4, .m4v] : [.mp4, .m4v, .mov]
+        // Keep the output container matched to the file extension so an mp4 asset can
+        // never be rewritten as a QuickTime mov (or vice versa) behind the same suffix.
+        let candidates: [AVFileType]
+        switch ext {
+        case "mov":
+            candidates = [.mov]
+        case "m4v":
+            candidates = [.m4v, .mp4]
+        default:
+            candidates = [.mp4]
+        }
         guard let outputType = candidates.first(where: { session.supportedFileTypes.contains($0) }) else {
             return false
         }

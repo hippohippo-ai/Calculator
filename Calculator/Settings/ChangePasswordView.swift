@@ -190,12 +190,12 @@ struct ChangePasswordView: View {
         switch kind {
         case .gallery:
             if appModel.isDefaultGalleryPassword {
-                return "当前图库解锁密码仍为默认密码 000000。请先在“原图库解锁密码”中输入 000000，再设置只有你知道的新密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后按 = 解锁。"
+                return "当前图库解锁密码仍为默认密码 000000。请先在“原图库解锁密码”中输入 000000，再设置只有你知道的新密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后长按 = 解锁。"
             }
             if appModel.isLegacyGalleryPassword {
                 return "当前图库使用旧版纯数字解锁密码（4–12 位），仍可正常解锁。验证原密码后，请将新密码设置为 6 位数字与运算符（+ − × ÷）组合。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
             }
-            return "修改前必须验证原图库解锁密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后按 = 解锁。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
+            return "修改前必须验证原图库解锁密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后长按 = 解锁。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
         case .export:
             let rule = "新密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
             if appModel.isDefaultExportPassword {

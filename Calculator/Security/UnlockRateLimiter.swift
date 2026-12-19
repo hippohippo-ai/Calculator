@@ -15,12 +15,16 @@ final class UnlockRateLimiter {
         var cooldownUntil: Date = .distantPast
     }
 
-    private static let account = "vault.unlock.ratelimit.v1"
+    private let account: String
     private let threshold = 5
     private let stateLock = NSLock()
     private var cachedState: State?
     /// Monotonic deadline for the current cooldown; 0 when no cooldown is active.
     private var monotonicCooldownUntil: TimeInterval = 0
+
+    init(account: String = "vault.unlock.ratelimit.v1") {
+        self.account = account
+    }
 
     func canAttempt(
         now: Date = Date(),
@@ -81,14 +85,14 @@ final class UnlockRateLimiter {
         defer { stateLock.unlock() }
         cachedState = State()
         monotonicCooldownUntil = 0
-        KeychainStore.remove(account: Self.account)
+        KeychainStore.remove(account: account)
     }
 
     /// Returns `nil` only when the Keychain read failed for a reason other than an absent
     /// item, so the caller can retry instead of caching a default state.
     private func loadState() -> State? {
         do {
-            guard let data = try KeychainStore.dataIfPresent(for: Self.account) else {
+            guard let data = try KeychainStore.dataIfPresent(for: account) else {
                 return State()
             }
             return (try? JSONDecoder().decode(State.self, from: data)) ?? State()
@@ -99,6 +103,6 @@ final class UnlockRateLimiter {
 
     private func saveState(_ state: State) {
         guard let data = try? JSONEncoder().encode(state) else { return }
-        try? KeychainStore.setData(data, account: Self.account)
+        try? KeychainStore.setData(data, account: account)
     }
 }

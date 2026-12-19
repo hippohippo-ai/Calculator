@@ -18,7 +18,7 @@ struct SettingsView: View {
                         if appModel.isDefaultGalleryPassword {
                             defaultPasswordWarning(
                                 title: "图库解锁密码仍为默认值 000000",
-                                detail: "任何人输入 000000 并按 = 即可进入图库，请立即修改。"
+                                detail: "任何人输入 000000 并长按 = 即可进入图库，请立即修改。"
                             )
                         }
                         if appModel.isLegacyGalleryPassword {
@@ -111,7 +111,7 @@ struct SettingsView: View {
                             title: "修改图库解锁密码",
                             subtitle: appModel.isDefaultGalleryPassword
                                 ? "当前为默认密码 000000 · 6 位数字或运算符"
-                                : "用于在计算器输入后按 = 解锁 · 6 位数字或 + − × ÷"
+                                : "用于在计算器输入后长按 = 解锁 · 6 位数字或 + − × ÷"
                         )
                     }
 
@@ -148,25 +148,23 @@ struct SettingsView: View {
                     Text("在计算器界面从屏幕左侧向右滑动进入纯黑相机：点击屏幕或按音量下键拍照，长按屏幕录像、松手停止；相机内横向滑动或双指双击退出并自动保存、回到计算器。相机打开时屏幕亮度强制降到最低并锁定，不受系统自动亮度等影响，退出后恢复。图库主界面向右滑动可锁定并返回计算器。拍照全程静音，无闪光灯与手电筒。")
                 }
 
-                if !appModel.isDecoySession {
-                    Section {
-                        NavigationLink {
-                            DecoyPasswordView()
-                        } label: {
-                            settingsRow(
-                                icon: "theatermasks.fill",
-                                color: AppTheme.orange,
-                                title: "诱饵图库与伪装密码",
-                                subtitle: appModel.hasDecoyVaultConfigured
-                                    ? "已开启 · 使用另一套密码进入独立空间"
-                                    : "未开启 · 可设置第二套密码进入独立图库"
-                            )
-                        }
-                    } header: {
-                        Text("诱饵图库")
-                    } footer: {
-                        Text("设置第二套 6 位密码后，在计算器输入该密码并按 = 会进入独立的诱饵图库；主图库与诱饵图库的文件、索引和主密钥完全隔离。诱饵图库中不会显示此设置入口。")
+                Section {
+                    NavigationLink {
+                        DecoyPasswordView()
+                    } label: {
+                        settingsRow(
+                            icon: "theatermasks.fill",
+                            color: AppTheme.orange,
+                            title: "诱饵图库与伪装密码",
+                            subtitle: decoyConfiguredForDisplay
+                                ? "已开启 · 使用另一套密码进入独立空间"
+                                : "未开启 · 可设置第二套密码进入独立图库"
+                        )
                     }
+                } header: {
+                    Text("诱饵图库")
+                } footer: {
+                    Text("设置第二套 6 位密码后，在计算器输入该密码并长按 = 会进入独立的诱饵图库；主图库与诱饵图库的文件、索引和主密钥完全隔离。主图库与诱饵图库的设置页面和入口完全一致。")
                 }
 
                 Section {
@@ -218,6 +216,12 @@ struct SettingsView: View {
         }
     }
 
+    /// Shows the configured status only for the vault the user is actually in: inside the
+    /// decoy vault the row must look identical to a primary vault without a decoy.
+    private var decoyConfiguredForDisplay: Bool {
+        appModel.hasDecoyVaultConfigured && !appModel.isDecoySession
+    }
+
     // MARK: - Face ID
 
     private var faceIDBinding: Binding<Bool> {
@@ -255,16 +259,16 @@ struct SettingsView: View {
             return faceIDStatus.message
         }
         if settings.faceIDEnabled {
-            return "已开启：输入解锁密码并按 = 后，还需通过面容 ID 验证"
+            return "已开启：输入解锁密码并长按 = 后，还需通过面容 ID 验证"
         }
-        return "已关闭：输入解锁密码并按 = 后，直接进入隐藏图库"
+        return "已关闭：输入解锁密码并长按 = 后，直接进入隐藏图库"
     }
 
     private var faceIDFooter: String {
         if !faceIDStatus.isAvailable {
             return "开启后可选择使用 Face ID：每次输入正确的图库解锁密码后，还需通过面容 ID 验证才能进入隐藏图库。只有硬件支持 Face ID 且已录入面容的设备才能开启；开启前会先进行一次面容 ID 验证。"
         }
-        return "开启后，在计算器输入正确解锁密码并按 = 后，还需通过 Face ID 验证才会进入隐藏图库；关闭时输入密码后直接进入。开启前会先验证一次面容 ID。如果之后在系统设置中移除或停用面容 ID，将自动关闭此选项并使用密码直接解锁；面容 ID 暂时锁定期间需先用设备密码解锁设备。"
+        return "开启后，在计算器输入正确解锁密码并长按 = 后，还需通过 Face ID 验证才会进入隐藏图库；关闭时输入密码后直接进入。开启前会先验证一次面容 ID。如果之后在系统设置中移除或停用面容 ID，将自动关闭此选项并使用密码直接解锁；面容 ID 暂时锁定期间需先用设备密码解锁设备。"
     }
 
     private var exportPasswordSubtitle: String {

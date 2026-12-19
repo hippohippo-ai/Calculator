@@ -45,7 +45,6 @@ struct AppRootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: appModel.isCovered)
-        .animation(.easeInOut(duration: 0.18), value: appModel.isSceneCaptured)
         .animation(.easeInOut(duration: 0.18), value: appModel.exportProgress != nil)
         .animation(.easeInOut(duration: 0.18), value: appModel.importProgress != nil)
         .preferredColorScheme(.dark)

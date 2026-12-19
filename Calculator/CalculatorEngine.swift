@@ -61,8 +61,11 @@ final class CalculatorEngine: ObservableObject {
 
     // MARK: - Button labels
 
-    /// Always shows "AC". The button clears the whole calculation.
-    var clearButtonTitle: String { "AC" }
+    /// Shows "C" while an entry or pending operation is active and "AC" when idle,
+    /// matching the real iOS calculator. The button clears the whole calculation.
+    var clearButtonTitle: String {
+        ((isEnteringNumber && currentValueText != "0") || pendingOperation != nil) ? "C" : "AC"
+    }
 
     // MARK: - Input
 

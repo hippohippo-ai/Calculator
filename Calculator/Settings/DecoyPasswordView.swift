@@ -17,9 +17,15 @@ struct DecoyPasswordView: View {
         case primary, decoy, confirm
     }
 
+    /// In the decoy session the page must look like a primary vault with no decoy
+    /// configured, never revealing that the real decoy already exists.
+    private var showsConfiguredState: Bool {
+        appModel.hasDecoyVaultConfigured && !appModel.isDecoySession
+    }
+
     var body: some View {
         Form {
-            if appModel.hasDecoyVaultConfigured {
+            if showsConfiguredState {
                 Section {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "checkmark.shield.fill")
@@ -29,7 +35,7 @@ struct DecoyPasswordView: View {
                             Text("诱饵图库已开启")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(AppTheme.label)
-                            Text("在计算器输入诱饵密码并按 = 即可进入独立的诱饵图库。主图库与诱饵图库的数据、索引和主密钥完全隔离。")
+                            Text("在计算器输入诱饵密码并长按 = 即可进入独立的诱饵图库。主图库与诱饵图库的数据、索引和主密钥完全隔离。")
                                 .font(.system(size: 12))
                                 .foregroundColor(AppTheme.secondaryLabel)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -124,7 +130,7 @@ struct DecoyPasswordView: View {
                         }
                     }
                 } footer: {
-                    Text("开启后，在计算器输入诱饵密码并按 = 即可进入独立的诱饵图库；诱饵图库中不会显示此设置入口。")
+                    Text("开启后，在计算器输入诱饵密码并长按 = 即可进入独立的诱饵图库。")
                 }
             }
 
@@ -297,7 +303,7 @@ struct DecoyPasswordView: View {
                 primaryPassword = ""
                 decoyPassword = ""
                 confirmDecoyPassword = ""
-                successMessage = "诱饵图库已开启。下次在计算器输入诱饵密码并按 = 即可进入。"
+                successMessage = "诱饵图库已开启。下次在计算器输入诱饵密码并长按 = 即可进入。"
             case .failure(let error):
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }

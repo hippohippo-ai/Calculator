@@ -149,13 +149,43 @@ struct CalculatorView: View {
                 calcButton(".", kind: .digit, size: size) {
                     engine.inputDecimal()
                 }
-                calcButton("=", kind: .operation, size: size) {
-                    engine.pressEquals { candidate in
-                        appModel.attemptUnlock(with: candidate)
-                    }
-                }
+                equalsButton(size: size)
             }
         }
+    }
+
+    /// Single tap calculates normally and never runs password derivation or failure
+    /// backoff. A 0.35 s long press additionally offers the typed sequence to the unlock
+    /// handler; wrong candidates still calculate normally, so nothing looks different.
+    private func equalsButton(size: CGFloat) -> some View {
+        Text("=")
+            .font(.system(size: size * 0.46, weight: .regular))
+            .foregroundColor(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(width: size, height: size)
+            .background(Color(red: 1.0, green: 0.58, blue: 0.0))
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+            .gesture(
+                ExclusiveGesture(
+                    LongPressGesture(minimumDuration: 0.35, maximumDistance: 24),
+                    TapGesture()
+                )
+                .onEnded { value in
+                    switch value {
+                    case .first(true):
+                        engine.pressEquals { candidate in
+                            appModel.attemptUnlock(with: candidate)
+                        }
+                    case .second(_):
+                        engine.pressEquals { _ in }
+                    default:
+                        break
+                    }
+                }
+            )
+            .accessibilityLabel("等于")
     }
 
     private func calcButton(

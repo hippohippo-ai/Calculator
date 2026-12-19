@@ -19,7 +19,7 @@ enum FaceIDSupportStatus: Equatable {
     var message: String {
         switch self {
         case .available:
-            return "开启后，在计算器输入正确解锁密码并按 = 后，还需通过面容 ID 验证才会进入隐藏图库；关闭时输入密码后直接进入隐藏图库。"
+            return "开启后，在计算器输入正确解锁密码并长按 = 后，还需通过面容 ID 验证才会进入隐藏图库；关闭时输入密码后直接进入隐藏图库。"
         case .notEnrolled:
             return "此设备支持 Face ID，但尚未录入面容。请先在系统“设置”中录入面容 ID，再回来开启。"
         case .passcodeNotSet:

@@ -41,21 +41,6 @@ struct CameraTouchSurfaceView: UIViewRepresentable {
         doubleTwoFinger.delaysTouchesEnded = false
         view.addGestureRecognizer(doubleTwoFinger)
 
-        // Gesture recognizers back up the raw-touch swipe detection so a horizontal
-        // swipe exits reliably in either direction on every iOS version.
-        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
-            let swipe = UISwipeGestureRecognizer(
-                target: context.coordinator,
-                action: #selector(Coordinator.handleSwipeExit(_:))
-            )
-            swipe.direction = direction
-            swipe.numberOfTouchesRequired = 1
-            swipe.cancelsTouchesInView = false
-            swipe.delaysTouchesBegan = false
-            swipe.delaysTouchesEnded = false
-            view.addGestureRecognizer(swipe)
-        }
-
         applyCallbacks(to: context.coordinator)
         return view
     }
@@ -86,11 +71,6 @@ struct CameraTouchSurfaceView: UIViewRepresentable {
         var onLongPressEnd: () -> Void = {}
         var onSwipeExit: () -> Void = {}
         var onTwoFingerDoubleTapExit: () -> Void = {}
-
-        @objc func handleSwipeExit(_ recognizer: UISwipeGestureRecognizer) {
-            guard recognizer.state == .ended, isEnabled else { return }
-            onSwipeExit()
-        }
 
         @objc func handleTwoFingerDoubleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, isEnabled else { return }

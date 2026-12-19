@@ -110,6 +110,8 @@ final class AppModel: NSObject, ObservableObject {
     private var shouldTerminateAfterLockDrain = false
     private var isTerminationScheduled = false
     private let unlockRateLimiter = UnlockRateLimiter()
+    private let passwordChangeLimiter = UnlockRateLimiter(account: "vault.pwdchange.ratelimit.v1")
+    private let decoySetupLimiter = UnlockRateLimiter(account: "vault.decoysetup.ratelimit.v1")
     private let passwordWorkQueue = DispatchQueue(label: "com.discreetvault.security.password", qos: .userInitiated)
     /// Invalidates in-flight password checks and Face ID prompts after a lock or unlock.
     private var unlockSessionID = UUID()
@@ -195,7 +197,7 @@ final class AppModel: NSObject, ObservableObject {
     private func wireServices() {
         cameraService.mediaDelivery = { [weak self] pending, completion in
             guard let self = self else {
-                completion(false)
+                completion(.failed)
                 return
             }
             self.deliverCameraMedia(pending, completion: completion)
@@ -287,7 +289,9 @@ final class AppModel: NSObject, ObservableObject {
             }
             return
         }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
         let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
         let captured = scene?.traitCollection.sceneCaptureState == .active
         if isSceneCaptured != captured {
@@ -303,7 +307,7 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Lock / unlock
 
-    /// Called from the calculator's `=` key with the typed sequence of digits/operators.
+    /// Called from the calculator's long-pressed `=` key with the typed sequence.
     /// Password derivation runs off the main thread and never blocks the calculator. A wrong
     /// candidate returns silently so the calculator simply shows its normal result. When the
     /// password is correct and Face ID is enabled, Face ID must succeed before the vault
@@ -337,12 +341,21 @@ final class AppModel: NSObject, ObservableObject {
               activeFaceIDRequestID == nil else { return }
         guard unlockRateLimiter.canAttempt() else { return }
         switch outcome {
-        case .failure:
-            // Wrong format/password or keychain failure: stay on the calculator with no hint.
-            unlockRateLimiter.recordFailure()
+        case .failure(let error):
+            // Only an actually wrong password counts toward backoff. A transient Keychain
+            // read failure must not silently lock out the real owner.
+            if let passwordError = error as? PasswordServiceError,
+               passwordError == .incorrectPassword {
+                unlockRateLimiter.recordFailure()
+            }
             return
         case .success(let access):
-            unlockRateLimiter.recordSuccess()
+            // A decoy unlock must not reset the wrong-password counter; otherwise a decoy
+            // holder can alternate guesses at the primary password with decoy unlocks and
+            // bypass the cooldown forever. Only a real primary unlock clears the state.
+            if access.profile == .primary {
+                unlockRateLimiter.recordSuccess()
+            }
             if settings.faceIDEnabled {
                 beginFaceIDUnlock(with: access, sessionID: sessionID)
             } else {
@@ -427,7 +440,7 @@ final class AppModel: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         restoreScreenBrightness()
         exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
-        if let pendingError = pendingCameraErrorAlert {
+        if access.profile == .primary, let pendingError = pendingCameraErrorAlert {
             pendingCameraErrorAlert = nil
             presentAlertWhenActive(pendingError)
         }
@@ -501,6 +514,14 @@ final class AppModel: NSObject, ObservableObject {
         newPassword: String,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
+        guard passwordChangeLimiter.canAttempt() else {
+            completion(.failure(PasswordServiceError.cryptoFailure("操作过于频繁，请稍后再试。")))
+            return
+        }
+        // Count every change attempt, successful or not, and never reset on success. A
+        // successful decoy change must not give an attacker unlimited probes at the
+        // primary password through the conflict check.
+        passwordChangeLimiter.recordFailure()
         let profile = currentProfile
         let service = passwords
         passwordWorkQueue.async { [weak self] in
@@ -574,26 +595,53 @@ final class AppModel: NSObject, ObservableObject {
         decoyPassword: String,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        guard currentProfile == .primary else {
-            completion(.failure(PasswordServiceError.cryptoFailure("诱饵图库只能在主图库中设置。")))
+        guard decoySetupLimiter.canAttempt() else {
+            completion(.failure(PasswordServiceError.cryptoFailure("操作过于频繁，请稍后再试。")))
             return
         }
         let service = passwords
+        let profile = currentProfile
         passwordWorkQueue.async { [weak self] in
             let result: Result<Void, Error>
-            do {
-                try service.configureDecoyPassword(primaryPassword: primaryPassword, decoyPassword: decoyPassword)
-                result = .success(())
-            } catch {
-                result = .failure(error)
+            if profile == .decoy {
+                // Inside the decoy vault, present the same form and checks as the primary
+                // vault without revealing that this is not the primary vault or touching
+                // any real vault data.
+                if !service.verifyGalleryPassword(primaryPassword, profile: .decoy) {
+                    result = .failure(PasswordServiceError.incorrectPassword)
+                } else if !PasswordPolicy.isValidGalleryPassword(decoyPassword) {
+                    result = .failure(PasswordServiceError.invalidNewGalleryPassword)
+                } else if service.verifyGalleryPassword(decoyPassword, profile: .decoy) {
+                    result = .failure(PasswordServiceError.cryptoFailure("诱饵密码不能与主图库解锁密码相同。"))
+                } else {
+                    result = .failure(PasswordServiceError.cryptoFailure("当前无法创建新的空间，请确认原密码或稍后再试。"))
+                }
+            } else {
+                do {
+                    try service.configureDecoyPassword(primaryPassword: primaryPassword, decoyPassword: decoyPassword)
+                    result = .success(())
+                } catch {
+                    result = .failure(error)
+                }
             }
             DispatchQueue.main.async {
                 guard let self = self else {
                     completion(result)
                     return
                 }
-                if case .success = result {
+                switch result {
+                case .success:
+                    self.decoySetupLimiter.recordSuccess()
                     self.hasDecoyVaultConfigured = service.hasDecoyVaultConfigured
+                case .failure(let error):
+                    if let passwordError = error as? PasswordServiceError {
+                        switch passwordError {
+                        case .incorrectPassword, .cryptoFailure:
+                            self.decoySetupLimiter.recordFailure()
+                        default:
+                            break
+                        }
+                    }
                 }
                 completion(result)
             }
@@ -648,6 +696,12 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     @objc private func handleWillResignActive() {
+        // Clear a partial calculation before the system snapshots the app for the
+        // switcher. An idle calculator is less suspicious than a black privacy cover.
+        if screen == .calculator, calculatorHasActiveInput {
+            calculatorHasActiveInput = false
+            calculatorResetID = UUID()
+        }
         if shouldApplyPrivacyCover {
             isCovered = true
             PrivacyShield.shared.show()
@@ -663,10 +717,21 @@ final class AppModel: NSObject, ObservableObject {
         if SystemUIGuard.shared.isActive {
             return
         }
-        // When the user hands an exported file to another app, resigning active must not
-        // erase the archive before the receiver reads it. Lock the vault behind the
-        // calculator but keep the active share session until it finishes or disappears.
-        hardLock(preservingActiveShare: hasActiveShareSheet)
+        // Handing an exported file to another app resigns active before backgrounding.
+        // Dismiss the share sheet behind the calculator immediately so it can never float
+        // over the calculator on return, while keeping only that archive alive for a short
+        // grace period so the receiver can finish reading it.
+        let activeShare = hasActiveShareSheet ? shareRequest : nil
+        if let activeShare = activeShare {
+            deferredShares[activeShare.id] = activeShare
+        }
+        hardLock(
+            preservingActiveShare: false,
+            delayedShareToCleanup: activeShare
+        )
+        if let activeShare = activeShare {
+            scheduleDeferredShareCleanup(activeShare)
+        }
     }
 
     @objc private func handleDidEnterBackground() {
@@ -716,8 +781,9 @@ final class AppModel: NSObject, ObservableObject {
     @objc private func handleDidBecomeActive() {
         // If the user returns before the save finishes, cancel any pending process exit.
         shouldTerminateAfterLockDrain = false
-        PrivacyShield.shared.hide()
         isCovered = false
+        // Hides the shield when capture is not active and re-shows it in one step when
+        // capture is active in the vault, avoiding a visible flash on return.
         updateSceneCaptureState()
         // System prompts (photo deletion, camera permission, Face ID) can finish while the
         // app is still inactive. Show the held alert only now.
@@ -1029,9 +1095,9 @@ final class AppModel: NSObject, ObservableObject {
         cameraService.capturePhoto()
     }
 
-    /// Opens the discreet camera from the calculator. While the vault is locked, captured
-    /// media stays in the protected `.work/camera` directory and is encrypted into the
-    /// vault on the next unlock.
+    /// Opens the discreet camera from the calculator. While the vault is locked, finished
+    /// captures are sealed with the primary vault's blind-capture public key and imported
+    /// into the vault on the next primary unlock.
     func enterCamera() {
         guard screen == .calculator, !isStoppingCamera else { return }
         guard !cameraService.isBusy else {
@@ -1176,7 +1242,13 @@ final class AppModel: NSObject, ObservableObject {
         // session was draining, leave the raw file in its original `.work/camera` directory
         // for recovery on the next unlock of that profile instead of importing it elsewhere.
         guard currentProfile == profile else {
-            completion(.failed)
+            if profile == .primary {
+                // Another profile is unlocked while this primary capture drains. Seal it
+                // instead of leaving plaintext; the next primary unlock recovers it.
+                sealLockedCameraMedia(pending, completion: completion)
+            } else {
+                completion(.failed)
+            }
             return
         }
         let lensTag = pending.lens?.shortTag
@@ -1202,10 +1274,42 @@ final class AppModel: NSObject, ObservableObject {
                 } else {
                     completion(.saved)
                 }
-            case .failure:
-                // CameraService leaves the raw file in `.work/camera` on failure so it can be
-                // recovered after the next unlock (e.g. Data Protection blocked the write).
-                completion(.failed)
+            case .failure(let error):
+                if (error as? VaultRepositoryError) == .locked, profile == .primary {
+                    // The vault is locked, so there is no master key. Seal the raw capture
+                    // with the primary vault's blind-capture public key and remove the
+                    // plaintext so nothing sensitive stays on disk until the next unlock.
+                    self.sealLockedCameraMedia(pending, completion: completion)
+                } else {
+                    // Keep the raw file in `.work/camera` for recovery on the next unlock
+                    // (for example Data Protection temporarily blocked the write).
+                    completion(.failed)
+                }
+            }
+        }
+    }
+
+    /// Seals a raw camera capture while the vault is locked, using the primary vault's
+    /// blind-capture public key, and removes the plaintext source. On photo success but
+    /// live-clip failure the photo is sealed and the raw clip stays for recovery.
+    private func sealLockedCameraMedia(
+        _ pending: PendingCameraMedia,
+        completion: @escaping (CameraMediaDeliveryOutcome) -> Void
+    ) {
+        let photoURL = pending.fileURL
+        let liveClipURL = pending.liveClipURL
+        DispatchQueue.global(qos: .userInitiated).async {
+            let photoSealed = BlindCaptureCrypto.sealAndRemoveOriginal(at: photoURL)
+            var liveClipSealed = true
+            if photoSealed, let liveClipURL = liveClipURL {
+                liveClipSealed = BlindCaptureCrypto.sealAndRemoveOriginal(at: liveClipURL)
+            }
+            DispatchQueue.main.async {
+                if photoSealed {
+                    completion(liveClipSealed ? .sealedForRecovery : .savedWithoutLiveClip)
+                } else {
+                    completion(.failed)
+                }
             }
         }
     }

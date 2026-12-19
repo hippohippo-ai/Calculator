@@ -152,7 +152,7 @@ final class ArchiveExporter {
         stateLock.unlock()
 
         let stagingDir = sessionDir.appendingPathComponent("staging", isDirectory: true)
-        let archiveURL = sessionDir.appendingPathComponent("Vault_\(ExportPlanner.archiveTimestamp()).\(format.fileExtension)")
+        let archiveURL = sessionDir.appendingPathComponent("Archive_\(ExportPlanner.archiveTimestamp()).\(format.fileExtension)")
 
         workerQueue.async { [weak self] in
             guard let self = self else { return }
@@ -212,8 +212,9 @@ final class ArchiveExporter {
                     }
                     if stripPhotoMetadata {
                         // Do not leave the staging file's creation/modification time in ZIP
-                        // headers; 7z already omits timestamps.
-                        let neutralDate = Date(timeIntervalSince1970: 315_532_800)
+                        // headers; 7z already omits timestamps. 1980-01-02 00:00:00 UTC stays
+                        // above the ZIP DOS timestamp floor even in western time zones.
+                        let neutralDate = Date(timeIntervalSince1970: 315_619_200)
                         try? fm.setAttributes(
                             [.modificationDate: neutralDate, .creationDate: neutralDate],
                             ofItemAtPath: fileURL.path

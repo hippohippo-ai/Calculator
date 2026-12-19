@@ -4,7 +4,7 @@ import AVFoundation
 import ImageIO
 import CryptoKit
 
-enum VaultRepositoryError: LocalizedError {
+enum VaultRepositoryError: LocalizedError, Equatable {
     case locked
     case duplicateFolderName
     case defaultFolderProtected
@@ -58,16 +58,37 @@ final class VaultRepository: ObservableObject {
     @Published private(set) var folders: [VaultFolder] = []
     @Published private(set) var isUnlocked = false
 
-    private(set) var paths: VaultPaths
+    private let sessionLock = NSLock()
+    private var _paths: VaultPaths
+    private var _masterKey: SymmetricKey?
+    private var _sessionID = UUID()
+
+    var paths: VaultPaths {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return _paths
+    }
+
+    private var masterKey: SymmetricKey? {
+        get {
+            sessionLock.lock()
+            defer { sessionLock.unlock() }
+            return _masterKey
+        }
+        set {
+            sessionLock.lock()
+            _masterKey = newValue
+            sessionLock.unlock()
+        }
+    }
 
     private let workerQueue = DispatchQueue(label: "com.discreetvault.vault.repository", qos: .userInitiated)
     private let workerKey = DispatchSpecificKey<UInt8>()
-    private var masterKey: SymmetricKey?
     private var index: VaultIndex?
     private let thumbnailCache = NSCache<NSString, UIImage>()
 
     init(paths: VaultPaths) {
-        self.paths = paths
+        self._paths = paths
         workerQueue.setSpecific(key: workerKey, value: 1)
         thumbnailCache.countLimit = 160
         thumbnailCache.totalCostLimit = 48 * 1024 * 1024
@@ -75,23 +96,63 @@ final class VaultRepository: ObservableObject {
 
     // MARK: - Session lifecycle
 
+    private struct SessionSnapshot {
+        let paths: VaultPaths
+        let masterKey: SymmetricKey?
+        let sessionID: UUID
+    }
+
+    private func sessionSnapshot() -> SessionSnapshot {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return SessionSnapshot(paths: _paths, masterKey: _masterKey, sessionID: _sessionID)
+    }
+
+    private func currentSessionID() -> UUID {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return _sessionID
+    }
+
+    private func restoreSession(_ snapshot: SessionSnapshot) {
+        sessionLock.lock()
+        _paths = snapshot.paths
+        _masterKey = snapshot.masterKey
+        _sessionID = snapshot.sessionID
+        sessionLock.unlock()
+    }
+
+    private func updateSession(paths: VaultPaths, sessionID: UUID) {
+        sessionLock.lock()
+        _paths = paths
+        _masterKey = nil
+        _sessionID = sessionID
+        sessionLock.unlock()
+    }
+
+    private func updatePathsOnly(_ newPaths: VaultPaths) {
+        sessionLock.lock()
+        _paths = newPaths
+        sessionLock.unlock()
+    }
+
     /// Main-thread friendly. Loads and validates the encrypted index, repairs missing
     /// default folders, and publishes `folders`/`items` synchronously when called on main.
     /// Passing a different profile switches the repository to that vault's directory tree.
     func unlock(with masterKey: SymmetricKey, profile: VaultProfile = .primary) throws {
         let snapshot: VaultIndex = try syncOnWorker {
-            let previousPaths = self.paths
-            if self.paths.profile != profile {
-                self.paths = VaultPaths(profile: profile)
+            let previous = self.sessionSnapshot()
+            if previous.paths.profile != profile {
                 self.thumbnailCache.removeAllObjects()
             }
+            let newSessionID = UUID()
+            self.updateSession(paths: VaultPaths(profile: profile), sessionID: newSessionID)
             do {
                 return try self.unlockLocked(with: masterKey)
             } catch {
-                self.masterKey = nil
                 self.index = nil
                 self.thumbnailCache.removeAllObjects()
-                self.paths = previousPaths
+                self.restoreSession(previous)
                 throw error
             }
         }
@@ -110,21 +171,18 @@ final class VaultRepository: ObservableObject {
         }
     }
 
-    /// Drops the master key, index and decrypted thumbnail cache. Waits for any in-flight
-    /// repository write/import on the worker queue to finish first.
+    /// Drops the master key, session token, index and decrypted thumbnail cache without
+    /// ever blocking the caller on the worker queue. In-flight imports/encryptions observe
+    /// the changed session token at their next chunk or poll and abort; the index and the
+    /// primary profile path are released asynchronously once the worker is free.
     func lock() {
-        let reset: () -> Void = { [weak self] in
-            guard let self = self else { return }
-            self.masterKey = nil
-            self.index = nil
-            self.thumbnailCache.removeAllObjects()
-            self.paths = VaultPaths(profile: .primary)
-        }
-        if DispatchQueue.getSpecific(key: workerKey) != nil {
-            reset()
-        } else {
-            workerQueue.sync(execute: reset)
-        }
+        let newSessionID = UUID()
+        sessionLock.lock()
+        _masterKey = nil
+        _sessionID = newSessionID
+        sessionLock.unlock()
+        thumbnailCache.removeAllObjects()
+
         let clearPublished: () -> Void = { [weak self] in
             guard let self = self else { return }
             self.isUnlocked = false
@@ -137,12 +195,21 @@ final class VaultRepository: ObservableObject {
         } else {
             DispatchQueue.main.async { clearPublished() }
         }
+
+        // Never block the main thread behind an in-flight import/encryption or thumbnail
+        // wait. The key and session token are already gone, so the worker's long operations
+        // stop at the next chunk or poll and saveIndexLocked fails with .locked. The index
+        // and the default profile path are released on the worker queue once it is free.
+        workerQueue.async { [weak self] in
+            guard let self = self, self.currentSessionID() == newSessionID else { return }
+            self.index = nil
+            self.updatePathsOnly(VaultPaths(profile: .primary))
+        }
     }
 
-    /// Thread-safe snapshot of the active vault paths. Used by callers outside the
-    /// repository worker queue so they never read `paths` while a profile switch is running.
+    /// Thread-safe snapshot of the active vault paths. Never blocks on the worker queue.
     func currentPaths() -> VaultPaths {
-        syncOnWorker { self.paths }
+        paths
     }
 
     func defaultFolder(for category: VaultCategory) -> VaultFolder? {
@@ -199,11 +266,84 @@ final class VaultRepository: ObservableObject {
     func recoverPendingWorkingFiles() {
         workerQueue.async { [weak self] in
             guard let self = self, self.masterKey != nil,
-                  let urls = self.cameraWorkFiles() else { return }
+                  let rawURLs = self.cameraWorkFiles() else { return }
+
+            // Captures made while the vault was locked are sealed as <original>.bvlt.
+            // Unseal them into a private staging directory so the existing import and
+            // Live-clip pairing pipeline can process them. The sealed originals are only
+            // removed after their staged copy imported (or attached) successfully.
+            var workingURLs: [URL] = []
+            var sealedSources: [URL: URL] = [:]
+            var recoveryStageDir: URL?
+            let fm = FileManager.default
+            let rawNames = Set(rawURLs.map { $0.lastPathComponent })
+            let opSessionID = self.currentSessionID()
+            let isCancelled: () -> Bool = { [weak self] in
+                guard let self = self else { return true }
+                return self.currentSessionID() != opSessionID
+            }
+            for url in rawURLs {
+                let rawName = url.lastPathComponent
+                if rawName.hasPrefix("."), rawName.hasSuffix(".vlt.tmp") {
+                    // Leftover encrypted temporary file from an interrupted blind seal.
+                    try? fm.removeItem(at: url)
+                    continue
+                }
+                guard url.pathExtension.lowercased() == BlindCaptureCrypto.sealedExtension else {
+                    workingURLs.append(url)
+                    continue
+                }
+                let originalName = String(rawName.dropLast(BlindCaptureCrypto.sealedExtension.count + 1))
+                guard !originalName.isEmpty, let key = self.masterKey else { continue }
+                if rawNames.contains(originalName) {
+                    // The plaintext original and its sealed copy both survived a crash
+                    // between sealing and deleting the plaintext. Import the plaintext and
+                    // drop the duplicate sealed copy instead of importing the media twice.
+                    try? fm.removeItem(at: url)
+                    continue
+                }
+                if isCancelled() { continue }
+                let dir: URL
+                if let existing = recoveryStageDir {
+                    dir = existing
+                } else {
+                    let created = self.paths.stagingDirectory
+                        .appendingPathComponent("camera-recovery-\(UUID().uuidString)", isDirectory: true)
+                    do {
+                        try SecureFileStore.createDirectory(at: created)
+                    } catch {
+                        continue
+                    }
+                    recoveryStageDir = created
+                    dir = created
+                }
+                let stagedURL = dir.appendingPathComponent(originalName)
+                do {
+                    try BlindCaptureCrypto.unsealFile(
+                        at: url,
+                        to: stagedURL,
+                        masterKey: key,
+                        shouldCancel: isCancelled
+                    )
+                    sealedSources[stagedURL] = url
+                    workingURLs.append(stagedURL)
+                } catch {
+                    try? fm.removeItem(at: stagedURL)
+                }
+            }
+            defer {
+                for (stagedURL, sealedURL) in sealedSources where !fm.fileExists(atPath: stagedURL.path) {
+                    try? fm.removeItem(at: sealedURL)
+                }
+                if let recoveryStageDir = recoveryStageDir {
+                    try? fm.removeItem(at: recoveryStageDir)
+                }
+            }
+
             var photoURLs: [URL] = []
             var liveClipURLs: [(url: URL, baseStem: String)] = []
             var videoURLs: [URL] = []
-            for url in urls {
+            for url in workingURLs {
                 let ext = url.pathExtension.lowercased()
                 if FileClassifier.photoExtensions.contains(ext) {
                     photoURLs.append(url)
@@ -235,7 +375,7 @@ final class VaultRepository: ObservableObject {
 
             // 3. Leftover Live companion clips are never imported as standalone videos.
             // Attach them to the photo that owns them; keep the raw file while its photo
-            // is still waiting in `.work/camera` or no photo matches yet.
+            // is still waiting in the camera work directory or no photo matches yet.
             for clip in liveClipURLs where !pairedClipPaths.contains(clip.url.path) {
                 if pendingPhotoStems.contains(clip.baseStem.lowercased()) { continue }
                 self.attachRecoveredLiveClipLocked(clipURL: clip.url, baseStem: clip.baseStem)
@@ -344,7 +484,12 @@ final class VaultRepository: ObservableObject {
     /// removes the raw file. Keeps the raw file when no photo matches or a transient
     /// failure occurs, so the clip is never imported as a standalone video or deleted.
     private func attachRecoveredLiveClipLocked(clipURL: URL, baseStem: String) {
-        guard let key = masterKey, var workingIndex = index else { return }
+        let opSessionID = currentSessionID()
+        let isCancelled: () -> Bool = { [weak self] in
+            guard let self = self else { return true }
+            return self.currentSessionID() != opSessionID
+        }
+        guard !isCancelled(), let key = masterKey, var workingIndex = index else { return }
         let fm = FileManager.default
         guard let position = matchingPhotoPositionLocked(forBaseStem: baseStem, in: workingIndex) else {
             return
@@ -357,7 +502,10 @@ final class VaultRepository: ObservableObject {
         let candidateName = "\(UUID().uuidString).vlt"
         let candidateURL = paths.filesDirectory.appendingPathComponent(candidateName)
         do {
-            try VaultCrypto.encryptFile(at: clipURL, to: candidateURL, using: key)
+            try VaultCrypto.encryptFile(at: clipURL, to: candidateURL, using: key, shouldCancel: isCancelled)
+            if isCancelled() {
+                throw VaultCryptoError.cancelled
+            }
         } catch {
             try? fm.removeItem(at: candidateURL)
             return
@@ -466,8 +614,15 @@ final class VaultRepository: ObservableObject {
     private func pendingCameraPhotoStems() -> Set<String> {
         guard let urls = cameraWorkFiles() else { return [] }
         var stems = Set<String>()
-        for url in urls where FileClassifier.photoExtensions.contains(url.pathExtension.lowercased()) {
-            stems.insert(url.deletingPathExtension().lastPathComponent.lowercased())
+        for url in urls {
+            var name = url.lastPathComponent
+            if name.lowercased().hasSuffix(".\(BlindCaptureCrypto.sealedExtension)") {
+                name = String(name.dropLast(BlindCaptureCrypto.sealedExtension.count + 1))
+            }
+            let candidate = URL(fileURLWithPath: name)
+            if FileClassifier.photoExtensions.contains(candidate.pathExtension.lowercased()) {
+                stems.insert(candidate.deletingPathExtension().lastPathComponent.lowercased())
+            }
         }
         return stems
     }
@@ -706,9 +861,18 @@ final class VaultRepository: ObservableObject {
         }
         workerQueue.async { [weak self] in
             var image: UIImage?
-            if let self = self, let key = self.masterKey {
+            let opSessionID = self?.currentSessionID() ?? UUID()
+            let isCancelled: () -> Bool = { [weak self] in
+                guard let self = self else { return true }
+                return self.currentSessionID() != opSessionID
+            }
+            if let self = self, !isCancelled(), let key = self.masterKey {
                 let url = self.paths.filesDirectory.appendingPathComponent(item.displayedFileName)
-                if let plaintext = try? VaultCrypto.decryptToData(at: url, using: key) {
+                if let plaintext = try? VaultCrypto.decryptToData(
+                    at: url,
+                    using: key,
+                    shouldCancel: isCancelled
+                ), !isCancelled() {
                     let ext = (item.editedFileExtension ?? (item.originalName as NSString).pathExtension).lowercased()
                     image = Self.decodePhotoData(plaintext, preferEmbeddedThumbnail: ext == "dng")
                 }
@@ -765,17 +929,29 @@ final class VaultRepository: ObservableObject {
         let target = paths.viewerTempDirectory.appendingPathComponent("\(UUID().uuidString)_\(safeName)")
         workerQueue.async { [weak self] in
             let result: Result<URL, Error>
+            let opSessionID = self?.currentSessionID() ?? UUID()
+            let isCancelled: () -> Bool = { [weak self] in
+                guard let self = self else { return true }
+                return self.currentSessionID() != opSessionID
+            }
             do {
-                guard let self = self, let key = self.masterKey else {
+                guard let self = self, !isCancelled(), let key = self.masterKey else {
                     throw VaultRepositoryError.locked
                 }
                 try SecureFileStore.createDirectory(at: self.paths.viewerTempDirectory)
                 let source = self.paths.filesDirectory.appendingPathComponent(item.displayedFileName)
-                try VaultCrypto.decryptFile(at: source, to: target, using: key)
+                try VaultCrypto.decryptFile(at: source, to: target, using: key, shouldCancel: isCancelled)
+                if isCancelled() {
+                    throw VaultRepositoryError.locked
+                }
                 result = .success(target)
             } catch {
                 try? FileManager.default.removeItem(at: target)
-                result = .failure(error)
+                if isCancelled() || (error as? VaultCryptoError) == .cancelled {
+                    result = .failure(VaultRepositoryError.locked)
+                } else {
+                    result = .failure(error)
+                }
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -800,17 +976,29 @@ final class VaultRepository: ObservableObject {
         let target = paths.viewerTempDirectory.appendingPathComponent("\(UUID().uuidString)_\(safeName)")
         workerQueue.async { [weak self] in
             let result: Result<URL, Error>
+            let opSessionID = self?.currentSessionID() ?? UUID()
+            let isCancelled: () -> Bool = { [weak self] in
+                guard let self = self else { return true }
+                return self.currentSessionID() != opSessionID
+            }
             do {
-                guard let self = self, let key = self.masterKey else {
+                guard let self = self, !isCancelled(), let key = self.masterKey else {
                     throw VaultRepositoryError.locked
                 }
                 try SecureFileStore.createDirectory(at: self.paths.viewerTempDirectory)
                 let source = self.paths.filesDirectory.appendingPathComponent(encryptedFileName)
-                try VaultCrypto.decryptFile(at: source, to: target, using: key)
+                try VaultCrypto.decryptFile(at: source, to: target, using: key, shouldCancel: isCancelled)
+                if isCancelled() {
+                    throw VaultRepositoryError.locked
+                }
                 result = .success(target)
             } catch {
                 try? FileManager.default.removeItem(at: target)
-                result = .failure(error)
+                if isCancelled() || (error as? VaultCryptoError) == .cancelled {
+                    result = .failure(VaultRepositoryError.locked)
+                } else {
+                    result = .failure(error)
+                }
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -836,12 +1024,27 @@ final class VaultRepository: ObservableObject {
     /// override this decrypts the displayed version (edited copy when present).
     func decryptItem(_ item: VaultItem, encryptedFileName: String? = nil, to destinationURL: URL) throws {
         try syncOnWorker {
-            guard let key = self.masterKey else {
+            let opSessionID = self.currentSessionID()
+            let isCancelled: () -> Bool = { [weak self] in
+                guard let self = self else { return true }
+                return self.currentSessionID() != opSessionID
+            }
+            guard !isCancelled(), let key = self.masterKey else {
                 throw VaultRepositoryError.locked
             }
             let fileName = encryptedFileName ?? item.displayedFileName
             let source = self.paths.filesDirectory.appendingPathComponent(fileName)
-            try VaultCrypto.decryptFile(at: source, to: destinationURL, using: key)
+            do {
+                try VaultCrypto.decryptFile(at: source, to: destinationURL, using: key, shouldCancel: isCancelled)
+                if isCancelled() {
+                    throw VaultRepositoryError.locked
+                }
+            } catch {
+                if isCancelled() || (error as? VaultCryptoError) == .cancelled {
+                    throw VaultRepositoryError.locked
+                }
+                throw error
+            }
         }
     }
 
@@ -1007,6 +1210,11 @@ final class VaultRepository: ObservableObject {
         // encryption and the index commit. Runs only on the serial worker queue during
         // unlock, so no import or edit can be in flight.
         cleanupOrphanedBlobsLocked(validItems: loaded.items)
+        if paths.profile == .primary {
+            // Make sure locked-state camera captures can be sealed with a public key whose
+            // private half only the primary master key can unwrap.
+            try? BlindCaptureCrypto.ensureKeyPair(masterKey: key)
+        }
         return loaded
     }
 
@@ -1110,7 +1318,12 @@ final class VaultRepository: ObservableObject {
         recordedAt: Date,
         liveVideoURL: URL? = nil
     ) throws -> VaultItem {
-        guard let key = masterKey, var workingIndex = index else {
+        let opSessionID = currentSessionID()
+        let isCancelled: () -> Bool = { [weak self] in
+            guard let self = self else { return true }
+            return self.currentSessionID() != opSessionID
+        }
+        guard !isCancelled(), let key = masterKey, var workingIndex = index else {
             throw VaultRepositoryError.locked
         }
         let fm = FileManager.default
@@ -1124,9 +1337,12 @@ final class VaultRepository: ObservableObject {
         let encryptedURL = paths.filesDirectory.appendingPathComponent(encryptedName)
 
         do {
-            try VaultCrypto.encryptFile(at: sourceURL, to: encryptedURL, using: key)
+            try VaultCrypto.encryptFile(at: sourceURL, to: encryptedURL, using: key, shouldCancel: isCancelled)
         } catch {
             try? fm.removeItem(at: encryptedURL)
+            if isCancelled() || (error as? VaultCryptoError) == .cancelled {
+                throw VaultRepositoryError.locked
+            }
             throw VaultRepositoryError.storageFailure("加密“\(safeName)”失败：\(error.localizedDescription)")
         }
 
@@ -1139,21 +1355,57 @@ final class VaultRepository: ObservableObject {
             let candidateName = "\(UUID().uuidString).vlt"
             let candidateURL = paths.filesDirectory.appendingPathComponent(candidateName)
             do {
-                try VaultCrypto.encryptFile(at: liveVideoURL, to: candidateURL, using: key)
+                try VaultCrypto.encryptFile(at: liveVideoURL, to: candidateURL, using: key, shouldCancel: isCancelled)
+                if isCancelled() {
+                    throw VaultCryptoError.cancelled
+                }
                 liveVideoName = candidateName
                 liveVideoExtension = liveVideoURL.pathExtension.lowercased()
                 liveVideoBlobURL = candidateURL
             } catch {
                 try? fm.removeItem(at: candidateURL)
+                if isCancelled() || (error as? VaultCryptoError) == .cancelled {
+                    try? fm.removeItem(at: encryptedURL)
+                    throw VaultRepositoryError.locked
+                }
             }
         }
 
         var thumbnailName: String?
-        if let generated = makeEncryptedThumbnailLocked(for: sourceURL, mediaKind: mediaKind, key: key) {
+        if let generated = makeEncryptedThumbnailLocked(
+            for: sourceURL,
+            mediaKind: mediaKind,
+            key: key,
+            shouldCancel: isCancelled
+        ) {
             thumbnailName = generated
         }
+        if isCancelled() {
+            try? fm.removeItem(at: encryptedURL)
+            if let liveVideoBlobURL = liveVideoBlobURL {
+                try? fm.removeItem(at: liveVideoBlobURL)
+            }
+            if let thumbnailName = thumbnailName {
+                try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
+            }
+            throw VaultRepositoryError.locked
+        }
 
-        let metadata = ThumbnailGenerator.extractMetadata(for: sourceURL, mediaKind: mediaKind)
+        let metadata = ThumbnailGenerator.extractMetadata(
+            for: sourceURL,
+            mediaKind: mediaKind,
+            shouldCancel: isCancelled
+        )
+        if isCancelled() {
+            try? fm.removeItem(at: encryptedURL)
+            if let liveVideoBlobURL = liveVideoBlobURL {
+                try? fm.removeItem(at: liveVideoBlobURL)
+            }
+            if let thumbnailName = thumbnailName {
+                try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
+            }
+            throw VaultRepositoryError.locked
+        }
         let attributes = try? fm.attributesOfItem(atPath: sourceURL.path)
         let fileSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
         let targetFolderID = resolveFolderIDLocked(folderID, category: category, index: &workingIndex)
@@ -1189,6 +1441,9 @@ final class VaultRepository: ObservableObject {
             }
             if let thumbnailName = thumbnailName {
                 try? fm.removeItem(at: paths.thumbnailsDirectory.appendingPathComponent(thumbnailName))
+            }
+            if isCancelled() || (error as? VaultRepositoryError) == .locked {
+                throw VaultRepositoryError.locked
             }
             throw error
         }
@@ -1267,9 +1522,29 @@ final class VaultRepository: ObservableObject {
         let stagingExtension = originalExtension.isEmpty ? "jpg" : originalExtension
         let stagingURL = paths.stagingDirectory.appendingPathComponent("revert-\(UUID().uuidString).\(stagingExtension)")
         var createdThumbURL: URL?
+        let opSessionID = currentSessionID()
+        let isCancelled: () -> Bool = { [weak self] in
+            guard let self = self else { return true }
+            return self.currentSessionID() != opSessionID
+        }
 
         do {
-            try VaultCrypto.decryptFile(at: originalURL, to: stagingURL, using: key)
+            do {
+                try VaultCrypto.decryptFile(
+                    at: originalURL,
+                    to: stagingURL,
+                    using: key,
+                    shouldCancel: isCancelled
+                )
+                if isCancelled() {
+                    throw VaultRepositoryError.locked
+                }
+            } catch {
+                if isCancelled() || (error as? VaultCryptoError) == .cancelled {
+                    throw VaultRepositoryError.locked
+                }
+                throw error
+            }
             let originalAttributes = try? fm.attributesOfItem(atPath: stagingURL.path)
             let originalSize = (originalAttributes?[.size] as? NSNumber)?.int64Value ?? existing.fileSize
             let thumbName = makeEncryptedThumbnailLocked(for: stagingURL, mediaKind: .photo, key: key)
@@ -1330,10 +1605,15 @@ final class VaultRepository: ObservableObject {
     private func makeEncryptedThumbnailLocked(
         for sourceURL: URL,
         mediaKind: VaultMediaKind,
-        key: SymmetricKey
+        key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil
     ) -> String? {
         guard mediaKind != .document else { return nil }
-        guard let image = ThumbnailGenerator.makeThumbnail(for: sourceURL, mediaKind: mediaKind),
+        guard let image = ThumbnailGenerator.makeThumbnail(
+            for: sourceURL,
+            mediaKind: mediaKind,
+            shouldCancel: shouldCancel
+        ),
               let jpeg = image.jpegData(compressionQuality: 0.72) else {
             return nil
         }

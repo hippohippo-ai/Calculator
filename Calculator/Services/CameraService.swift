@@ -15,6 +15,9 @@ enum CameraMediaDeliveryOutcome {
     /// The still/video is saved, but the paired Live clip could not be encrypted. The raw
     /// clip stays in `.work/camera` for the next unlock to attach to the imported item.
     case savedWithoutLiveClip
+    /// Media was sealed with the blind-capture public key while the vault was locked;
+    /// the plaintext raw files were removed and the sealed copies are recovered on unlock.
+    case sealedForRecovery
     /// Nothing was imported; raw files stay in `.work/camera` for recovery.
     case failed
 }
@@ -94,6 +97,7 @@ final class CameraService: ObservableObject {
     private var stopWaiters: [() -> Void] = []
     private var fileSerial = 0
     private var runtimeErrorObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
 
     init(hardware: CameraHardwareService, paths: VaultPaths) {
         self.hardware = hardware
@@ -116,6 +120,9 @@ final class CameraService: ObservableObject {
 
     deinit {
         if let observer = runtimeErrorObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -338,6 +345,10 @@ final class CameraService: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             runtimeErrorObserver = nil
         }
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            interruptionObserver = nil
+        }
         let session = built.session
         runtimeErrorObserver = NotificationCenter.default.addObserver(
             forName: .AVCaptureSessionRuntimeError,
@@ -348,6 +359,14 @@ final class CameraService: ObservableObject {
             let nsError = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
             let detail = nsError?.localizedDescription ?? "相机会话运行时错误。"
             self.onError?(.configurationFailed(detail))
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, case .running(let activeRun) = self.state, activeRun == runID else { return }
+            self.onError?(.sessionInterrupted)
         }
 
         sessionQueue.async { [weak self] in
@@ -523,6 +542,10 @@ final class CameraService: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             runtimeErrorObserver = nil
         }
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            interruptionObserver = nil
+        }
     }
 
     // MARK: - Readiness
@@ -689,6 +712,7 @@ final class CameraService: ObservableObject {
         // Flash defaults to off and the torch is forced off. Suppression is explicitly
         // enabled for every request because the output reported support above.
         photoSettings.isShutterSoundSuppressionEnabled = true
+        photoSettings.flashMode = .off
         let dimensions = photoOutput.maxPhotoDimensions
         if dimensions.width > 0, dimensions.height > 0 {
             photoSettings.maxPhotoDimensions = dimensions
@@ -831,7 +855,7 @@ final class CameraService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch outcome {
-                case .saved:
+                case .saved, .sealedForRecovery:
                     try? FileManager.default.removeItem(at: pending.fileURL)
                     if let liveClipURL = pending.liveClipURL {
                         try? FileManager.default.removeItem(at: liveClipURL)

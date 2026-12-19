@@ -9,7 +9,7 @@ enum PasswordPolicy {
     static let legacyGalleryMaxLength = 12
     static let exportMinLength = 4
     static let exportMaxLength = 128
-    static let kdfIterations: UInt32 = 150_000
+    static let kdfIterations: UInt32 = 300_000
 
     /// Factory defaults only. Personal passwords must never be hard-coded.
     static let galleryOperators = ["+", "−", "×", "÷"]
@@ -228,8 +228,18 @@ final class PasswordService {
 
         // Always run two KDFs (real or dummy) so an observer cannot tell whether a decoy
         // vault exists from unlock timing.
-        let primaryKey = evaluateEnvelope(primaryEnvelope, candidate: candidate)
-        let decoyKey = evaluateEnvelope(decoyEnvelope, candidate: candidate)
+        // Use the other envelope's iteration count for a dummy KDF so envelopes created
+        // before or after an iteration bump still take the same total time.
+        let primaryKey = evaluateEnvelope(
+            primaryEnvelope,
+            candidate: candidate,
+            dummyIterations: decoyEnvelope?.iterations ?? PasswordPolicy.kdfIterations
+        )
+        let decoyKey = evaluateEnvelope(
+            decoyEnvelope,
+            candidate: candidate,
+            dummyIterations: primaryEnvelope?.iterations ?? PasswordPolicy.kdfIterations
+        )
         if let primaryKey = primaryKey {
             return UnlockedVaultAccess(profile: .primary, masterKey: primaryKey)
         }
@@ -265,14 +275,9 @@ final class PasswordService {
         guard oldPassword != newPassword else {
             throw PasswordServiceError.newPasswordMatchesOld
         }
-        let otherProfile: VaultProfile = profile == .primary ? .decoy : .primary
-        if verifyGalleryPassword(newPassword, profile: otherProfile) {
-            // Inside the decoy vault, never reveal that another vault exists.
-            let message = profile == .decoy
-                ? "该密码不可用，请更换其他数字与运算符组合。"
-                : "不能与诱饵图库密码相同。"
-            throw PasswordServiceError.cryptoFailure(message)
-        }
+        // Verify the old password FIRST so nobody can probe the other vault's password
+        // with an arbitrary oldPassword. The conflict check and envelope derivation run
+        // for both outcomes so a conflict and a successful change do the same KDF work.
         guard let envelope = try loadEnvelope(account: profile.envelopeAccount) else {
             throw PasswordServiceError.notInitialized
         }
@@ -280,11 +285,18 @@ final class PasswordService {
             throw PasswordServiceError.incorrectPassword
         }
         let masterKey = try openMasterKey(envelope: envelope, password: oldPassword)
+        let otherProfile: VaultProfile = profile == .primary ? .decoy : .primary
+        let conflictsWithOtherProfile = verifyGalleryPassword(newPassword, profile: otherProfile)
         let newEnvelope = try makeEnvelope(
             password: newPassword,
             isUsingDefaultPassword: false,
             existingMasterKey: masterKey
         )
+        if conflictsWithOtherProfile {
+            // Identical message and work for both profiles: never reveal which vault
+            // owns the conflicting credential.
+            throw PasswordServiceError.cryptoFailure("该密码不可用，请更换其他数字与运算符组合。")
+        }
         try saveEnvelope(newEnvelope, account: profile.envelopeAccount)
     }
 
@@ -343,7 +355,12 @@ final class PasswordService {
         // Give the decoy vault its own export password item (factory default) so the
         // decoy can never see or overwrite the primary vault's export password.
         try bootstrapExportPasswordIfNeeded(profile: .decoy)
-        try saveEnvelope(envelope, account: VaultProfile.decoy.envelopeAccount)
+        do {
+            try saveEnvelope(envelope, account: VaultProfile.decoy.envelopeAccount)
+        } catch {
+            KeychainStore.remove(account: VaultProfile.decoy.exportPasswordAccount)
+            throw error
+        }
     }
 
     /// Erases the entire decoy vault directory first, then its envelope and export
@@ -474,12 +491,16 @@ final class PasswordService {
     /// Opens the master key when the envelope exists and the candidate has the right
     /// format; otherwise spends the same PBKDF2 work against a dummy salt so unlock timing
     /// does not reveal whether a decoy vault is configured.
-    private func evaluateEnvelope(_ envelope: VaultKeyEnvelope?, candidate: String) -> SymmetricKey? {
+    private func evaluateEnvelope(
+        _ envelope: VaultKeyEnvelope?,
+        candidate: String,
+        dummyIterations: UInt32
+    ) -> SymmetricKey? {
         guard let envelope = envelope, isPasswordFormatValid(candidate, for: envelope) else {
             _ = try? VaultCrypto.derivePasswordKey(
                 password: candidate,
                 salt: Self.dummySalt,
-                iterations: PasswordPolicy.kdfIterations
+                iterations: dummyIterations
             )
             return nil
         }

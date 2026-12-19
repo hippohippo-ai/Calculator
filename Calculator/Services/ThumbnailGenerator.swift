@@ -53,7 +53,11 @@ enum ThumbnailGenerator {
     /// Reads duration and display dimensions from a plaintext staging file. Photos honor
     /// EXIF orientation; videos use the preferred track transform so stored dimensions
     /// match what the viewer shows.
-    static func extractMetadata(for url: URL, mediaKind: VaultMediaKind) -> MediaMetadata {
+    static func extractMetadata(
+        for url: URL,
+        mediaKind: VaultMediaKind,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> MediaMetadata {
         switch mediaKind {
         case .photo:
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -94,8 +98,12 @@ enum ThumbnailGenerator {
                     }
                 }
             }
-            if semaphore.wait(timeout: .now() + 5.0) == .timedOut {
-                task.cancel()
+            let deadline = Date().addingTimeInterval(5.0)
+            while semaphore.wait(timeout: .now() + 0.1) == .timedOut {
+                if shouldCancel?() == true || Date() >= deadline {
+                    task.cancel()
+                    break
+                }
             }
             return box.snapshot
         case .document:
@@ -106,12 +114,17 @@ enum ThumbnailGenerator {
     /// Generates a decrypted-in-memory thumbnail from a temporary plaintext file.
     /// Photos are decoded through ImageIO (honouring EXIF orientation); videos use
     /// `AVAssetImageGenerator` at a frame just after the start.
-    static func makeThumbnail(for url: URL, mediaKind: VaultMediaKind, maxPixelSize: CGFloat = 512) -> UIImage? {
+    static func makeThumbnail(
+        for url: URL,
+        mediaKind: VaultMediaKind,
+        maxPixelSize: CGFloat = 512,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> UIImage? {
         switch mediaKind {
         case .photo:
             return makeImageThumbnail(url: url, maxPixelSize: maxPixelSize)
         case .video:
-            return makeVideoThumbnail(url: url, maxPixelSize: maxPixelSize)
+            return makeVideoThumbnail(url: url, maxPixelSize: maxPixelSize, shouldCancel: shouldCancel)
         case .document:
             return nil
         }
@@ -159,7 +172,11 @@ enum ThumbnailGenerator {
         return UIImage(cgImage: cgImage)
     }
 
-    private static func makeVideoThumbnail(url: URL, maxPixelSize: CGFloat) -> UIImage? {
+    private static func makeVideoThumbnail(
+        url: URL,
+        maxPixelSize: CGFloat,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> UIImage? {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -177,8 +194,12 @@ enum ThumbnailGenerator {
                 box.set(result.image)
             }
         }
-        if semaphore.wait(timeout: .now() + 5.0) == .timedOut {
-            task.cancel()
+        let deadline = Date().addingTimeInterval(5.0)
+        while semaphore.wait(timeout: .now() + 0.1) == .timedOut {
+            if shouldCancel?() == true || Date() >= deadline {
+                task.cancel()
+                break
+            }
         }
         guard let cgImage = box.snapshot else { return nil }
         return UIImage(cgImage: cgImage)

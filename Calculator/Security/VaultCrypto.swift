@@ -3,13 +3,14 @@ import CryptoKit
 import CommonCrypto
 import Security
 
-enum VaultCryptoError: LocalizedError {
+enum VaultCryptoError: LocalizedError, Equatable {
     case randomFailure
     case kdfFailure
     case sealFailed
     case malformedFile
     case authenticationFailed
     case missingSource(String)
+    case cancelled
 
     var errorDescription: String? {
         switch self {
@@ -25,6 +26,8 @@ enum VaultCryptoError: LocalizedError {
             return "文件校验失败，可能已损坏或密钥不匹配。"
         case .missingSource(let name):
             return "找不到文件：\(name)"
+        case .cancelled:
+            return "操作已取消。"
         }
     }
 }
@@ -114,7 +117,8 @@ enum VaultCrypto {
     }
 
     static func wrapMasterKey(_ masterKey: SymmetricKey, using wrappingKey: SymmetricKey) throws -> Data {
-        let plaintext = keyData(masterKey)
+        var plaintext = keyData(masterKey)
+        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
         let box = try AES.GCM.seal(plaintext, using: wrappingKey, authenticating: masterKeyWrapAAD)
         guard let combined = box.combined else {
             throw VaultCryptoError.sealFailed
@@ -124,7 +128,8 @@ enum VaultCrypto {
 
     static func unwrapMasterKey(_ wrapped: Data, using wrappingKey: SymmetricKey) throws -> SymmetricKey {
         let box = try AES.GCM.SealedBox(combined: wrapped)
-        let plaintext = try AES.GCM.open(box, using: wrappingKey, authenticating: masterKeyWrapAAD)
+        var plaintext = try AES.GCM.open(box, using: wrappingKey, authenticating: masterKeyWrapAAD)
+        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
         guard plaintext.count == keyByteCount else {
             throw VaultCryptoError.authenticationFailed
         }
@@ -153,7 +158,12 @@ enum VaultCrypto {
     /// records. Each chunk's AAD binds the file ID, the chunk index and a final-chunk flag,
     /// so a truncated file or a chunk moved in from another file fails authentication.
     /// A zero-byte file still gets one empty final chunk so an empty file is not just a header.
-    static func encryptFile(at sourceURL: URL, to destinationURL: URL, using key: SymmetricKey) throws {
+    static func encryptFile(
+        at sourceURL: URL,
+        to destinationURL: URL,
+        using key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sourceURL.path) else {
             throw VaultCryptoError.missingSource(sourceURL.lastPathComponent)
@@ -171,6 +181,9 @@ enum VaultCrypto {
             var index: UInt64 = 0
             var pending = try input.read(upToCount: chunkSize) ?? Data()
             while true {
+                if shouldCancel?() == true {
+                    throw VaultCryptoError.cancelled
+                }
                 let next = try input.read(upToCount: chunkSize) ?? Data()
                 let isFinal = next.isEmpty
                 let sealed = try seal(
@@ -238,7 +251,12 @@ enum VaultCrypto {
         try SecureFileStore.setCompleteProtection(at: destinationURL)
     }
 
-    static func decryptFile(at sourceURL: URL, to destinationURL: URL, using key: SymmetricKey) throws {
+    static func decryptFile(
+        at sourceURL: URL,
+        to destinationURL: URL,
+        using key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sourceURL.path) else {
             throw VaultCryptoError.missingSource(sourceURL.lastPathComponent)
@@ -247,7 +265,7 @@ enum VaultCrypto {
         do {
             let output = try FileHandle(forWritingTo: destinationURL)
             defer { try? output.close() }
-            try readChunks(from: sourceURL, using: key) { plaintext in
+            try readChunks(from: sourceURL, using: key, shouldCancel: shouldCancel) { plaintext in
                 try output.write(contentsOf: plaintext)
             }
         } catch {
@@ -257,12 +275,16 @@ enum VaultCrypto {
         try SecureFileStore.setCompleteProtection(at: destinationURL)
     }
 
-    static func decryptToData(at sourceURL: URL, using key: SymmetricKey) throws -> Data {
+    static func decryptToData(
+        at sourceURL: URL,
+        using key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> Data {
         guard FileManager.default.fileExists(atPath: sourceURL.path) else {
             throw VaultCryptoError.missingSource(sourceURL.lastPathComponent)
         }
         var result = Data()
-        try readChunks(from: sourceURL, using: key) { plaintext in
+        try readChunks(from: sourceURL, using: key, shouldCancel: shouldCancel) { plaintext in
             result.append(plaintext)
         }
         return result
@@ -273,6 +295,7 @@ enum VaultCrypto {
     private static func readChunks(
         from sourceURL: URL,
         using key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil,
         consume: (Data) throws -> Void
     ) throws {
         let input = try FileHandle(forReadingFrom: sourceURL)
@@ -281,9 +304,9 @@ enum VaultCrypto {
             throw VaultCryptoError.malformedFile
         }
         if magic == fileMagicV1 {
-            try readChunksV1(from: input, using: key, consume: consume)
+            try readChunksV1(from: input, using: key, shouldCancel: shouldCancel, consume: consume)
         } else if magic == fileMagicV2 {
-            try readChunksV2(from: input, using: key, consume: consume)
+            try readChunksV2(from: input, using: key, shouldCancel: shouldCancel, consume: consume)
         } else {
             throw VaultCryptoError.malformedFile
         }
@@ -293,11 +316,15 @@ enum VaultCrypto {
     private static func readChunksV1(
         from input: FileHandle,
         using key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil,
         consume: (Data) throws -> Void
     ) throws {
         let maximumSealedLength = chunkSize + 64
         var index: UInt64 = 0
         while let lengthData = try readExactly(4, from: input) {
+            if shouldCancel?() == true {
+                throw VaultCryptoError.cancelled
+            }
             guard lengthData.count == 4 else {
                 throw VaultCryptoError.malformedFile
             }
@@ -328,16 +355,21 @@ enum VaultCrypto {
     private static func readChunksV2(
         from input: FileHandle,
         using key: SymmetricKey,
+        shouldCancel: (() -> Bool)? = nil,
         consume: (Data) throws -> Void
     ) throws {
-        guard let fileID = try readExactly(fileIDByteCount, from: input),
-              fileID.count == fileIDByteCount else {
+        guard let rawFileID = try readExactly(fileIDByteCount, from: input),
+              rawFileID.count == fileIDByteCount else {
             throw VaultCryptoError.malformedFile
         }
+        let fileID = rawFileID
         let maximumSealedLength = chunkSize + 64
         var index: UInt64 = 0
         var sawFinal = false
         while let lengthData = try readExactly(4, from: input) {
+            if shouldCancel?() == true {
+                throw VaultCryptoError.cancelled
+            }
             guard !sawFinal else {
                 // Extra data after the authenticated final chunk is not a valid VLT2 file.
                 throw VaultCryptoError.malformedFile

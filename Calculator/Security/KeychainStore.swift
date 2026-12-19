@@ -19,14 +19,25 @@ enum KeychainStore {
     private static let service = "com.discreetvault.calculator.vault"
 
     static func setData(_ data: Data, account: String) throws {
-        SecItemDelete(baseQuery(account: account) as CFDictionary)
-        var attributes = baseQuery(account: account)
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        attributes[kSecAttrSynchronizable as String] = kCFBooleanFalse as Any
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainStoreError.status(status)
+        let query = baseQuery(account: account)
+        let updateAttributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainStoreError.status(updateStatus)
+        }
+        var addAttributes = query
+        addAttributes[kSecValueData as String] = data
+        addAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        addAttributes[kSecAttrSynchronizable as String] = kCFBooleanFalse as Any
+        let addStatus = SecItemAdd(addAttributes as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainStoreError.status(addStatus)
         }
     }
 

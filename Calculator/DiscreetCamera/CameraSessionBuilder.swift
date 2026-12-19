@@ -154,6 +154,7 @@ enum CameraSessionBuilder {
         videoOutput.deliversPreviewSizedOutputBuffers = true
         guard session.canAddOutput(videoOutput) else { return nil }
         session.addOutput(videoOutput)
+        configureVideoOutputSettings(for: [videoOutput])
 
         let photoOutput = AVCapturePhotoOutput()
         guard session.canAddOutput(photoOutput) else { return nil }
@@ -220,7 +221,6 @@ enum CameraSessionBuilder {
             videoOutput: videoOutput,
             connection: finalVideoConnection
         )
-        configureVideoOutputSettings(for: [stream])
         return BuiltCameraSession(
             session: session,
             isMultiCam: false,
@@ -320,6 +320,7 @@ enum CameraSessionBuilder {
             }
 
             let audioStream: BuiltAudioStream? = includeAudio ? addAudioStream(to: session, isMultiCam: isMultiCam) : nil
+            configureVideoOutputSettings(for: streams)
 
             session.commitConfiguration()
             committed = true
@@ -332,7 +333,6 @@ enum CameraSessionBuilder {
                 if hardwareCost > 1.0 || pressureCost > 1.0 {
                     throw CameraError.hardwareCostExceeded
                 }
-                configureVideoOutputSettings(for: streams)
                 return BuiltCameraSession(
                     session: session,
                     isMultiCam: true,
@@ -346,7 +346,6 @@ enum CameraSessionBuilder {
                 )
             }
 
-            configureVideoOutputSettings(for: streams)
             return BuiltCameraSession(
                 session: session,
                 isMultiCam: false,
@@ -397,14 +396,18 @@ enum CameraSessionBuilder {
     }
 
     private static func configureVideoOutputSettings(for streams: [BuiltLensStream]) {
-        for stream in streams {
-            let available = stream.videoOutput.availableVideoPixelFormatTypes
+        configureVideoOutputSettings(for: streams.map { $0.videoOutput })
+    }
+
+    private static func configureVideoOutputSettings(for outputs: [AVCaptureVideoDataOutput]) {
+        for output in outputs {
+            let available = output.availableVideoPixelFormatTypes
             if available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-                stream.videoOutput.videoSettings = [
+                output.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
                 ]
             } else if available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-                stream.videoOutput.videoSettings = [
+                output.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
                 ]
             }

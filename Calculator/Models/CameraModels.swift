@@ -222,6 +222,7 @@ enum CameraError: LocalizedError, Equatable {
     case writeFailed(String)
     case notReady
     case cancelled
+    case sessionInterrupted
 
     var errorDescription: String? {
         switch self {
@@ -245,6 +246,8 @@ enum CameraError: LocalizedError, Equatable {
             return "相机尚未就绪，请稍后再试。"
         case .cancelled:
             return "操作已取消。"
+        case .sessionInterrupted:
+            return "相机会话被系统中断。"
         }
     }
 }

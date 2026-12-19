@@ -328,6 +328,8 @@ struct PhotoEditorView: View {
 // MARK: - Image rendering
 
 enum PhotoEditRenderer {
+    private static let sharedCIContext = CIContext(options: [CIContextOption.cacheIntermediates: false])
+
     /// Returns an upright preview copy whose longest pixel edge is at most `maxPixelSize`.
     /// Used for on-screen display so rotating never allocates full-resolution bitmaps.
     static func downscaled(_ image: UIImage, maxPixelSize: CGFloat) -> UIImage {
@@ -471,8 +473,7 @@ enum PhotoEditRenderer {
         ).intersection(extent)
         guard !cropRect.isNull, cropRect.width >= 1, cropRect.height >= 1 else { return nil }
         let cropped = working.cropped(to: cropRect)
-        let context = CIContext(options: [CIContextOption.cacheIntermediates: false])
-        guard let output = context.createCGImage(cropped, from: cropRect) else { return nil }
+        guard let output = Self.sharedCIContext.createCGImage(cropped, from: cropRect) else { return nil }
         return UIImage(cgImage: output, scale: 1, orientation: .up)
     }
 
