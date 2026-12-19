@@ -10,6 +10,9 @@ enum PhotoLibraryImportService {
     private struct StagedCopy {
         let fileURL: URL
         let liveVideoURL: URL?
+        /// True when the provider advertised a Live Photo, even if its paired movie could
+        /// not be staged and only the still image was copied.
+        let wasLivePhoto: Bool
         let displayName: String
         let creationDate: Date?
         let directory: URL
@@ -39,6 +42,7 @@ enum PhotoLibraryImportService {
         var importedItems: [VaultItem] = []
         var assetIdentifiers: [String] = []
         var failedCount = 0
+        var partialLiveFailureCount = 0
         let fm = FileManager.default
         let initialPaths = repository.currentPaths()
         let profile = initialPaths.profile
@@ -81,7 +85,12 @@ enum PhotoLibraryImportService {
                     expectedProfile: profile
                 )
                 importedItems.append(item)
-                if let identifier = result.assetIdentifier, !identifier.isEmpty {
+                let liveClipLost = stagedCopy.wasLivePhoto && item.liveVideoFileName == nil
+                if liveClipLost {
+                    partialLiveFailureCount += 1
+                } else if let identifier = result.assetIdentifier, !identifier.isEmpty {
+                    // Only fully imported items may be offered for deletion, so a Live
+                    // Photo whose motion failed to encrypt never loses its original.
                     assetIdentifiers.append(identifier)
                 }
             } catch {
@@ -93,7 +102,8 @@ enum PhotoLibraryImportService {
         return PhotoImportSummary(
             importedItems: importedItems,
             failedCount: failedCount,
-            assetIdentifiers: assetIdentifiers
+            assetIdentifiers: assetIdentifiers,
+            partialLiveFailureCount: partialLiveFailureCount
         )
     }
 
@@ -144,7 +154,12 @@ enum PhotoLibraryImportService {
                         return
                     }
                     do {
-                        let copied = try copyIntoStaging(source: url, providerExtension: providerExtension, directory: directory)
+                        let copied = try copyIntoStaging(
+                            source: url,
+                            providerExtension: providerExtension,
+                            directory: directory,
+                            wasLivePhoto: isLivePhotoProvider
+                        )
                         continuation.resume(returning: copied)
                     } catch {
                         continuation.resume(throwing: error)
@@ -203,6 +218,7 @@ enum PhotoLibraryImportService {
         return StagedCopy(
             fileURL: photoURL,
             liveVideoURL: videoURL,
+            wasLivePhoto: true,
             displayName: safeName,
             creationDate: nil,
             directory: directory
@@ -233,7 +249,12 @@ enum PhotoLibraryImportService {
         try SecureFileStore.setCompleteProtection(at: url)
     }
 
-    private static func copyIntoStaging(source: URL, providerExtension: String, directory: URL) throws -> StagedCopy {
+    private static func copyIntoStaging(
+        source: URL,
+        providerExtension: String,
+        directory: URL,
+        wasLivePhoto: Bool
+    ) throws -> StagedCopy {
         let rawName = source.lastPathComponent
         let baseName = rawName.isEmpty ? "相册项目_\(UUID().uuidString.prefix(6)).\(providerExtension)" : rawName
         var safeName = FileNames.sanitizedFileName(baseName, fallback: "相册项目.\(providerExtension)")
@@ -250,6 +271,7 @@ enum PhotoLibraryImportService {
         return StagedCopy(
             fileURL: destination,
             liveVideoURL: nil,
+            wasLivePhoto: wasLivePhoto,
             displayName: safeName,
             creationDate: creationDate,
             directory: directory

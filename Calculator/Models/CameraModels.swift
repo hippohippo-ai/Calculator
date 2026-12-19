@@ -52,31 +52,6 @@ enum CameraLens: String, CaseIterable, Codable, Identifiable, Hashable {
     var position: AVCaptureDevice.Position {
         isFront ? .front : .back
     }
-
-    /// Physical lenses expanded from a virtual device, in a deterministic order.
-    static func physicalLenses(from deviceType: AVCaptureDevice.DeviceType) -> [CameraLens] {
-        switch deviceType {
-        case .builtInDualCamera:
-            return [.backWide, .backTelephoto]
-        case .builtInDualWideCamera:
-            return [.backUltraWide, .backWide]
-        case .builtInTripleCamera:
-            return [.backUltraWide, .backWide, .backTelephoto]
-        case .builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera:
-            return physicalLenses(fromSingleType: deviceType)
-        default:
-            return []
-        }
-    }
-
-    private static func physicalLenses(fromSingleType type: AVCaptureDevice.DeviceType) -> [CameraLens] {
-        switch type {
-        case .builtInWideAngleCamera: return [.backWide, .front]
-        case .builtInUltraWideCamera: return [.backUltraWide]
-        case .builtInTelephotoCamera: return [.backTelephoto]
-        default: return []
-        }
-    }
 }
 
 enum VideoResolution: String, CaseIterable, Codable, Identifiable {

@@ -309,9 +309,13 @@ struct DecoyPasswordView: View {
         errorMessage = nil
         successMessage = nil
         isSubmitting = true
-        appModel.removeDecoyVault {
+        appModel.removeDecoyVault { removed in
             isSubmitting = false
-            successMessage = "诱饵图库已停用，相关加密数据已擦除。"
+            if removed {
+                successMessage = "诱饵图库已停用，相关加密数据已擦除。"
+            } else {
+                errorMessage = "诱饵图库的数据未能完全删除，请释放存储空间后重试。"
+            }
         }
     }
 }

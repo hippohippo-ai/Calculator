@@ -15,8 +15,12 @@ enum CalculatorOperation: Equatable {
 /// or a non-password key such as `.` or %). When `=` is pressed and that sequence has a
 /// candidate length (4–12 keys), it is offered to the unlock handler before the normal
 /// calculation runs. This lets a six-character password mix digits and operators, for
-/// example `12+34` or `1+2×3+`. Wrong candidates just produce the calculator result, with no
+/// example `12+34` or `1÷0+23`. Wrong candidates just produce the calculator result, with no
 /// error or hint, so a bystander cannot tell the difference.
+///
+/// A divide-by-zero in the middle of a candidate (for example `1÷0+23`) puts the display
+/// into Error, but the candidate sequence stays intact and keeps recording digits and
+/// operators, so such a password can still unlock the vault.
 final class CalculatorEngine: ObservableObject {
     @Published private(set) var displayText: String = "0"
     @Published private(set) var isError: Bool = false
@@ -27,8 +31,6 @@ final class CalculatorEngine: ObservableObject {
     private var lastOperation: CalculatorOperation?
     private var lastOperand: Decimal?
     private var currentValueText: String = "0"
-    /// Digits typed since the current entry began, only while the entry is pure digits.
-    private var pureDigits: String?
     /// Raw digit/operator key sequence since the last boundary. `""` means no keys yet;
     /// `nil` means a non-password key (decimal point, ±, %) was pressed.
     private var passwordCandidate: String? = ""
@@ -46,6 +48,16 @@ final class CalculatorEngine: ObservableObject {
         raiseOnUnderflow: false,
         raiseOnDivideByZero: false
     )
+    private static let displayFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.usesSignificantDigits = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = 10
+        return formatter
+    }()
 
     // MARK: - Button labels
 
@@ -56,7 +68,9 @@ final class CalculatorEngine: ObservableObject {
 
     func inputDigit(_ digit: Int) {
         guard (0...9).contains(digit) else { return }
-        if isError { clearAll() }
+        // Leaving Error only resets the arithmetic state. A typed password candidate
+        // such as 1÷0+23 stays intact.
+        if isError { resetMathState() }
         let text = String(digit)
 
         if !isEnteringNumber {
@@ -66,11 +80,10 @@ final class CalculatorEngine: ObservableObject {
                 lastOperand = nil
             }
             currentValueText = text
-            pureDigits = text
             isEnteringNumber = true
             hasPendingOperand = true
         } else {
-            let digitCount = (pureDigits ?? currentValueText).filter { $0.isNumber }.count
+            let digitCount = currentValueText.filter { $0.isNumber }.count
             guard digitCount < maximumDigits else { return }
             if currentValueText == "0" {
                 currentValueText = text
@@ -79,18 +92,14 @@ final class CalculatorEngine: ObservableObject {
             } else {
                 currentValueText += text
             }
-            if let existing = pureDigits {
-                pureDigits = existing + text
-            } else {
-                pureDigits = nil
-            }
         }
         appendPasswordCharacter(text)
         updateDisplay()
     }
 
     func inputDecimal() {
-        if isError { clearAll() }
+        if isError { resetMathState() }
+        // A decimal point is not a gallery-password character: it ends the candidate.
         passwordCandidate = nil
         if !isEnteringNumber {
             if pendingOperation == nil {
@@ -99,32 +108,31 @@ final class CalculatorEngine: ObservableObject {
                 lastOperand = nil
             }
             currentValueText = "0."
-            pureDigits = nil
             isEnteringNumber = true
             hasPendingOperand = true
         } else if !currentValueText.contains(".") {
             currentValueText += "."
-            pureDigits = nil
         }
         updateDisplay()
     }
 
     func toggleSign() {
-        guard !isError else { return }
+        // ± is not a gallery-password character, so it ends the candidate even in Error.
         passwordCandidate = nil
+        guard !isError else { return }
         if currentValueText.hasPrefix("-") {
             currentValueText.removeFirst()
         } else {
             currentValueText = "-" + currentValueText
         }
-        pureDigits = nil
         hasPendingOperand = true
         updateDisplay()
     }
 
     func percent() {
-        guard !isError else { return }
+        // % is not a gallery-password character, so it ends the candidate even in Error.
         passwordCandidate = nil
+        guard !isError else { return }
         guard let value = decimalValue(from: currentValueText) else { return }
 
         if pendingOperation != nil, let base = accumulator, hasPendingOperand {
@@ -141,7 +149,6 @@ final class CalculatorEngine: ObservableObject {
             }
             currentValueText = format(result)
         }
-        pureDigits = nil
         isEnteringNumber = false
         hasPendingOperand = true
         lastOperation = nil
@@ -150,12 +157,22 @@ final class CalculatorEngine: ObservableObject {
     }
 
     func setOperation(_ operation: CalculatorOperation) {
-        guard !isError else { return }
-        guard let value = decimalValue(from: currentValueText) else { return }
+        let symbol = operationSymbol(for: operation)
+        // Even after Error, keep recording operators so a sequence such as 1÷0+÷2 is
+        // not lost before the user presses =.
+        guard !isError else {
+            appendPasswordCharacter(symbol)
+            return
+        }
+        guard let value = decimalValue(from: currentValueText) else {
+            appendPasswordCharacter(symbol)
+            return
+        }
 
         if let pending = pendingOperation, let base = accumulator, hasPendingOperand {
             guard let result = evaluate(base, value, pending) else {
-                setError()
+                setError(preservingCandidate: true)
+                appendPasswordCharacter(symbol)
                 return
             }
             accumulator = result
@@ -167,10 +184,9 @@ final class CalculatorEngine: ObservableObject {
         pendingOperation = operation
         isEnteringNumber = false
         hasPendingOperand = false
-        pureDigits = nil
         lastOperation = nil
         lastOperand = nil
-        appendPasswordCharacter(operationSymbol(for: operation))
+        appendPasswordCharacter(symbol)
         updateDisplay()
     }
 
@@ -184,7 +200,6 @@ final class CalculatorEngine: ObservableObject {
         lastOperand = nil
         pendingOperation = nil
         currentValueText = "0"
-        pureDigits = nil
         passwordCandidate = ""
         isEnteringNumber = false
         hasPendingOperand = false
@@ -195,18 +210,16 @@ final class CalculatorEngine: ObservableObject {
     // MARK: - Equals / unlock
 
     /// Handles `=`. A digit/operator key sequence of candidate length is offered to the
-    /// unlock handler first; the normal calculation always runs so a wrong password is
-    /// indistinguishable from ordinary calculator use.
+    /// unlock handler first, even when the arithmetic display shows Error. The normal
+    /// calculation always runs so a wrong password is indistinguishable from ordinary
+    /// calculator use.
     func pressEquals(unlockHandler: (String) -> Void) {
-        guard !isError else {
-            passwordCandidate = ""
-            return
-        }
-
         if let candidate = candidateForUnlock() {
             unlockHandler(candidate)
         }
         passwordCandidate = ""
+
+        guard !isError else { return }
 
         guard let value = decimalValue(from: currentValueText) else {
             setError()
@@ -225,7 +238,6 @@ final class CalculatorEngine: ObservableObject {
             lastOperand = value
             isEnteringNumber = false
             hasPendingOperand = false
-            pureDigits = nil
             updateDisplay()
             return
         }
@@ -238,7 +250,6 @@ final class CalculatorEngine: ObservableObject {
             currentValueText = format(result)
             isEnteringNumber = false
             hasPendingOperand = false
-            pureDigits = nil
             updateDisplay()
             return
         }
@@ -247,7 +258,6 @@ final class CalculatorEngine: ObservableObject {
         currentValueText = format(value)
         isEnteringNumber = false
         hasPendingOperand = false
-        pureDigits = nil
         lastOperation = nil
         lastOperand = nil
         accumulator = nil
@@ -281,14 +291,28 @@ final class CalculatorEngine: ObservableObject {
 
     // MARK: - Math
 
-    private func setError() {
+    /// Resets only the arithmetic state, keeping the password candidate. Used when the
+    /// user starts entering a new number after Error.
+    private func resetMathState() {
         accumulator = nil
         lastOperation = nil
         lastOperand = nil
         pendingOperation = nil
         currentValueText = "0"
-        pureDigits = nil
-        passwordCandidate = ""
+        isEnteringNumber = false
+        hasPendingOperand = false
+        isError = false
+    }
+
+    private func setError(preservingCandidate: Bool = false) {
+        accumulator = nil
+        lastOperation = nil
+        lastOperand = nil
+        pendingOperation = nil
+        currentValueText = "0"
+        if !preservingCandidate {
+            passwordCandidate = ""
+        }
         isEnteringNumber = false
         hasPendingOperand = false
         isError = true
@@ -329,15 +353,8 @@ final class CalculatorEngine: ObservableObject {
 
     private func format(_ value: Decimal) -> String {
         if value == 0 { return "0" }
-        let formatter = NumberFormatter()
-        formatter.locale = posixLocale
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.usesSignificantDigits = false
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = 10
         let number = NSDecimalNumber(decimal: value)
-        if let text = formatter.string(from: number), !text.isEmpty, text != "NaN" {
+        if let text = Self.displayFormatter.string(from: number), !text.isEmpty, text != "NaN" {
             return text
         }
         return number.stringValue

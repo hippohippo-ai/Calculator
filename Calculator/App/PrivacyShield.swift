@@ -18,11 +18,15 @@ final class PrivacyShield {
             DispatchQueue.main.async { [weak self] in self?.show() }
             return
         }
-        if let overlayWindow = overlayWindow {
+        guard let scene = Self.candidateScene() else { return }
+        if let overlayWindow = overlayWindow, overlayWindow.windowScene === scene {
             overlayWindow.isHidden = false
             return
         }
-        guard let scene = Self.candidateScene() else { return }
+        // The scene was recreated or the cached window is stale: bind a fresh overlay to
+        // the current scene instead of keeping a hidden window on a dead scene.
+        overlayWindow?.isHidden = true
+        overlayWindow = nil
         let window = UIWindow(windowScene: scene)
         window.windowLevel = UIWindow.Level.alert + 1
         window.backgroundColor = .black

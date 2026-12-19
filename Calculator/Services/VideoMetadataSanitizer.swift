@@ -11,7 +11,7 @@ private final class VideoSanitizeState: @unchecked Sendable {
 /// system sharing metadata filter. A Live Photo's paired .mov and ordinary videos use the
 /// same path.
 enum VideoMetadataSanitizer {
-    private static let supportedExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    static let supportedExtensions: Set<String> = ["mov", "mp4", "m4v"]
 
     /// Sanitizes the movie at fileURL in place. Returns true when the file is safe to
     /// export (sanitized, or an unsupported container left unchanged), and false when a

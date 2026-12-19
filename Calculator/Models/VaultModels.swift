@@ -244,10 +244,20 @@ struct PhotoImportSummary {
     let importedItems: [VaultItem]
     let failedCount: Int
     let assetIdentifiers: [String]
-}
+    /// Number of Live Photos whose still image imported but whose paired movie could not
+    /// be encrypted. Their asset identifiers are deliberately left out of
+    /// `assetIdentifiers` so the originals are kept.
+    let partialLiveFailureCount: Int
 
-struct DocumentImportSummary {
-    let importedItems: [VaultItem]
-    let failedCount: Int
-    let importedOriginalURLs: [URL]
+    init(
+        importedItems: [VaultItem],
+        failedCount: Int,
+        assetIdentifiers: [String],
+        partialLiveFailureCount: Int = 0
+    ) {
+        self.importedItems = importedItems
+        self.failedCount = failedCount
+        self.assetIdentifiers = assetIdentifiers
+        self.partialLiveFailureCount = partialLiveFailureCount
+    }
 }

@@ -535,7 +535,7 @@ struct VaultHomeView: View {
     @ViewBuilder
     private var rootContent: some View {
         let isEmpty = categoryFolders.isEmpty && rootLooseItems.isEmpty
-        if !isSelecting, !isEmpty {
+        if !isSelecting {
             quickActionsRow
         }
 
@@ -570,7 +570,7 @@ struct VaultHomeView: View {
 
     @ViewBuilder
     private var folderContent: some View {
-        if !isSelecting, !folderItems.isEmpty {
+        if !isSelecting {
             quickActionsRow
         }
 
@@ -1252,7 +1252,7 @@ struct VaultHomeView: View {
     private func handleGallerySwipeRight() {
         guard galleryNavigationAllowed else { return }
         if openedFolderID != nil {
-            // Inside a folder, the same right-edge swipe goes back to the gallery root.
+            // Inside a folder, a left-edge swipe goes back to the gallery root.
             // Locking stays on the root screen and on the explicit lock button.
             openedFolderID = nil
             closeSearch()
@@ -1597,12 +1597,10 @@ private struct QuickActionsFramePreferenceKey: PreferenceKey {
     }
 }
 
-/// Observes a rightward horizontal swipe across the gallery with a window-level UIKit pan
-/// recognizer to lock the vault and return to the calculator. A SwiftUI `DragGesture`
-/// attached to the gallery's `ScrollView` via `.simultaneousGesture` stops firing reliably
-/// on iOS 26, where simultaneous gestures are no longer recognized alongside ancestor
-/// scroll gestures. The recognizer never cancels touches, so scrolling, buttons and the
-/// utility icon row keep working.
+/// Observes a rightward swipe that starts at the left screen edge with a window-level
+/// UIKit screen-edge pan recognizer to lock the vault or return to the gallery root.
+/// Requiring the screen edge avoids accidental lockouts during diagonal scrolling.
+/// The recognizer never cancels touches, so scrolling and buttons keep working.
 private struct GallerySwipeGestureView: UIViewRepresentable {
     let isEnabled: Bool
     let shouldIgnoreStart: (CGPoint) -> Bool
@@ -1644,7 +1642,7 @@ private struct GallerySwipeGestureView: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: GallerySwipeGestureView
         private weak var window: UIWindow?
-        private var panRecognizer: UIPanGestureRecognizer?
+        private var edgeRecognizer: UIScreenEdgePanGestureRecognizer?
 
         init(_ parent: GallerySwipeGestureView) {
             self.parent = parent
@@ -1655,26 +1653,25 @@ private struct GallerySwipeGestureView: UIViewRepresentable {
                 detach()
                 return
             }
-            if self.window === window, panRecognizer != nil { return }
+            if self.window === window, edgeRecognizer != nil { return }
             detach()
-            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-            recognizer.minimumNumberOfTouches = 1
-            recognizer.maximumNumberOfTouches = 1
+            let recognizer = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.edges = .left
             recognizer.cancelsTouchesInView = false
             recognizer.delaysTouchesBegan = false
             recognizer.delaysTouchesEnded = false
             recognizer.delegate = self
             window.addGestureRecognizer(recognizer)
             self.window = window
-            panRecognizer = recognizer
+            edgeRecognizer = recognizer
         }
 
         func detach() {
-            if let panRecognizer = panRecognizer {
-                panRecognizer.delegate = nil
-                panRecognizer.view?.removeGestureRecognizer(panRecognizer)
+            if let edgeRecognizer = edgeRecognizer {
+                edgeRecognizer.delegate = nil
+                edgeRecognizer.view?.removeGestureRecognizer(edgeRecognizer)
             }
-            panRecognizer = nil
+            edgeRecognizer = nil
             window = nil
         }
 
@@ -1685,7 +1682,7 @@ private struct GallerySwipeGestureView: UIViewRepresentable {
             true
         }
 
-        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        @objc private func handlePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
             guard recognizer.state == .ended, parent.isEnabled, let window = window else { return }
             let translation = recognizer.translation(in: window)
             let dx = translation.x

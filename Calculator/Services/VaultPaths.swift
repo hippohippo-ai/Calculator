@@ -18,6 +18,15 @@ enum VaultProfile: String, Equatable {
         case .decoy: return "vault.decoy.envelope.v1"
         }
     }
+
+    /// Keychain item holding this vault profile's own export password. The decoy vault
+    /// must never read or overwrite the primary vault's export password.
+    var exportPasswordAccount: String {
+        switch self {
+        case .primary: return "vault.export.password.v1"
+        case .decoy: return "vault.decoy.export.password.v1"
+        }
+    }
 }
 
 /// All persistent and transient vault data lives under

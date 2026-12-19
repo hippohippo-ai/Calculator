@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import ImageIO
+import CoreImage
 import UniformTypeIdentifiers
 
 /// Non-destructive photo editor: 90° rotation and freeform corner-handle cropping.
@@ -423,9 +424,70 @@ enum PhotoEditRenderer {
         return UIImage(cgImage: croppedImage, scale: 1, orientation: .up)
     }
 
+    /// Renders the rotated + cropped result with a lazy Core Image chain and only one
+    /// final bitmap allocation at the target size. This avoids several full-resolution
+    /// RGBA copies when saving 48MP photos.
     static func render(image: UIImage, quarterTurns: Int, unitCropRect: CGRect) -> UIImage {
+        if let rendered = renderMemorySafe(image: image, quarterTurns: quarterTurns, unitCropRect: unitCropRect) {
+            return rendered
+        }
         let rotatedImage = rotated(image, quarterTurns: quarterTurns)
         return cropped(rotatedImage, unitRect: unitCropRect)
+    }
+
+    static func renderMemorySafe(image: UIImage, quarterTurns: Int, unitCropRect: CGRect) -> UIImage? {
+        guard let cgImage = image.cgImage else { return nil }
+        let source = CIImage(cgImage: cgImage)
+        let upright = source.oriented(forExifOrientation: exifOrientation(for: image.imageOrientation))
+        let steps = ((quarterTurns % 4) + 4) % 4
+        let rotateExif: Int32
+        switch steps {
+        case 1: rotateExif = 6
+        case 2: rotateExif = 3
+        case 3: rotateExif = 8
+        default: rotateExif = 1
+        }
+        var working = upright.oriented(forExifOrientation: rotateExif)
+        let origin = working.extent.origin
+        if origin != .zero {
+            working = working.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
+        }
+        let extent = working.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let unit = unitCropRect.standardized
+        let minX = min(max(unit.minX, 0), 1)
+        let minY = min(max(unit.minY, 0), 1)
+        let maxX = min(max(unit.maxX, 0), 1)
+        let maxY = min(max(unit.maxY, 0), 1)
+        guard maxX > minX, maxY > minY else { return nil }
+        // CIImage uses a bottom-left origin; the unit crop rectangle uses top-left.
+        let pixelWidth = extent.width
+        let pixelHeight = extent.height
+        let cropRect = CGRect(
+            x: extent.minX + (minX * pixelWidth).rounded(.down),
+            y: extent.minY + ((1 - maxY) * pixelHeight).rounded(.down),
+            width: max(((maxX - minX) * pixelWidth).rounded(.toNearestOrAwayFromZero), 1),
+            height: max(((maxY - minY) * pixelHeight).rounded(.toNearestOrAwayFromZero), 1)
+        ).intersection(extent)
+        guard !cropRect.isNull, cropRect.width >= 1, cropRect.height >= 1 else { return nil }
+        let cropped = working.cropped(to: cropRect)
+        let context = CIContext(options: [CIContextOption.cacheIntermediates: false])
+        guard let output = context.createCGImage(cropped, from: cropRect) else { return nil }
+        return UIImage(cgImage: output, scale: 1, orientation: .up)
+    }
+
+    private static func exifOrientation(for orientation: UIImage.Orientation) -> Int32 {
+        switch orientation {
+        case .up: return 1
+        case .upMirrored: return 2
+        case .down: return 3
+        case .downMirrored: return 4
+        case .leftMirrored: return 5
+        case .right: return 6
+        case .rightMirrored: return 7
+        case .left: return 8
+        @unknown default: return 1
+        }
     }
 
     static func aspectFit(size: CGSize, in bounds: CGSize) -> CGRect {

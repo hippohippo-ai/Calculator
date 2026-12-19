@@ -45,8 +45,11 @@ enum KeychainStore {
         return result as? Data
     }
 
-    static func remove(account: String) {
-        SecItemDelete(baseQuery(account: account) as CFDictionary)
+    /// Deletes the item. Returns true when the item is gone (deleted or already absent).
+    @discardableResult
+    static func remove(account: String) -> Bool {
+        let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 
     private static func baseQuery(account: String) -> [String: Any] {

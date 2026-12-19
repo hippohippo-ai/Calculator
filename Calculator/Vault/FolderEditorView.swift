@@ -145,7 +145,7 @@ struct MoveItemRequest: Identifiable {
 }
 
 /// Sheet listing all folders of the item's category. Choosing one moves every requested
-/// item into it (sequentially, stopping and reporting the first failure).
+/// item into it in a single index transaction.
 struct MoveItemSheet: View {
     let request: MoveItemRequest
     let repository: VaultRepository
@@ -281,22 +281,13 @@ struct MoveItemSheet: View {
         }
         isMoving = true
         errorMessage = nil
-        moveNext(ids: ids, index: 0, destination: folder)
-    }
-
-    private func moveNext(ids: [UUID], index: Int, destination: VaultFolder) {
-        guard index < ids.count else {
+        repository.moveItems(ids: ids, toFolderID: folder.id) { result in
             isMoving = false
-            onMoved()
-            dismiss()
-            return
-        }
-        repository.moveItem(id: ids[index], toFolderID: destination.id) { result in
             switch result {
             case .success:
-                moveNext(ids: ids, index: index + 1, destination: destination)
+                onMoved()
+                dismiss()
             case .failure(let error):
-                isMoving = false
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }

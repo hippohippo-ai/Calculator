@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum ExifSanitizer {
-    private static let supportedExtensions: Set<String> = [
+    static let supportedExtensions: Set<String> = [
         "jpg", "jpeg", "jpe", "heic", "heif", "png", "tif", "tiff"
     ]
 

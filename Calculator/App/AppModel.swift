@@ -22,8 +22,15 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Published UI state
 
-    @Published var screen: Screen = .calculator
+    @Published var screen: Screen = .calculator {
+        didSet {
+            guard oldValue != screen else { return }
+            refreshSceneCaptureWatch()
+        }
+    }
     @Published var isCovered = false
+    /// True while the active window scene is being recorded or mirrored.
+    @Published private(set) var isSceneCaptured = false
     @Published private(set) var calculatorResetID = UUID()
     @Published private(set) var isDefaultGalleryPassword = true
     @Published private(set) var isLegacyGalleryPassword = false
@@ -61,6 +68,9 @@ final class AppModel: NSObject, ObservableObject {
     /// Alert raised while the app was still inactive (a system prompt was closing). It is
     /// shown once the app is active again.
     private var pendingAlertAfterActivation: (epoch: UUID, screen: Screen, alert: AppAlert)?
+    /// Camera errors are never shown on the calculator disguise screen; they are held
+    /// here and shown after the next successful gallery unlock.
+    private var pendingCameraErrorAlert: AppAlert?
     /// Export sessions whose share sheet was dismissed by backgrounding. Their temp
     /// directories are erased after a short grace period so an external share target can
     /// finish reading the archive, while `finishShare` and unlock cleanup must not erase
@@ -80,6 +90,8 @@ final class AppModel: NSObject, ObservableObject {
     /// Re-asserts minimum brightness while the camera screen is active so system
     /// auto-brightness, Control Center or other system changes cannot raise it.
     private var brightnessLockTimer: Timer?
+    /// Polls the scene capture state while vault or camera content is on screen.
+    private var sceneCaptureTimer: Timer?
     /// Single-instance camera drain state. A lock-screen transition fires both
     /// willResignActive and didEnterBackground; the second call must reuse the first drain.
     private struct CameraDrainSession {
@@ -136,6 +148,7 @@ final class AppModel: NSObject, ObservableObject {
 
     deinit {
         brightnessLockTimer?.invalidate()
+        sceneCaptureTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -149,6 +162,10 @@ final class AppModel: NSObject, ObservableObject {
             try passwords.bootstrapExportPasswordIfNeeded()
         } catch {
             // The export sheet surfaces a clear error if the export password is unavailable.
+        }
+        if (try? passwords.decoyVaultExists()) == true {
+            // Existing decoy vaults from older builds get their own export password item.
+            try? passwords.bootstrapExportPasswordIfNeeded(profile: .decoy)
         }
         isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: .primary)
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
@@ -220,6 +237,68 @@ final class AppModel: NSObject, ObservableObject {
             name: UIScreen.brightnessDidChangeNotification,
             object: nil
         )
+        center.addObserver(
+            self,
+            selector: #selector(handleScreenCaptureChanged),
+            name: UIScreen.capturedDidChangeNotification,
+            object: nil
+        )
+    }
+
+    // MARK: - Screen capture protection
+
+    @objc private func handleScreenCaptureChanged() {
+        if Thread.isMainThread {
+            updateSceneCaptureState()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateSceneCaptureState()
+            }
+        }
+    }
+
+    /// Keeps the capture poll running while vault or camera content is visible and
+    /// updates the blackout shield immediately.
+    private func refreshSceneCaptureWatch() {
+        updateSceneCaptureState()
+        if screen != .calculator {
+            if sceneCaptureTimer == nil {
+                let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                    self?.updateSceneCaptureState()
+                }
+                timer.tolerance = 0.2
+                RunLoop.main.add(timer, forMode: .common)
+                sceneCaptureTimer = timer
+            }
+        } else {
+            sceneCaptureTimer?.invalidate()
+            sceneCaptureTimer = nil
+        }
+    }
+
+    /// Reads the active scene's capture state (screen recording, mirroring or remote
+    /// control). While vault or camera content is visible, the PrivacyShield window sits
+    /// above every app window, including full-screen viewers and editors, so a capture
+    /// never sees decrypted media.
+    private func updateSceneCaptureState() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateSceneCaptureState()
+            }
+            return
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let captured = scene?.traitCollection.sceneCaptureState == .active
+        if isSceneCaptured != captured {
+            isSceneCaptured = captured
+        }
+        let needsCaptureShield = captured && screen != .calculator
+        if needsCaptureShield {
+            PrivacyShield.shared.show()
+        } else if !isCovered {
+            PrivacyShield.shared.hide()
+        }
     }
 
     // MARK: - Lock / unlock
@@ -328,11 +407,14 @@ final class AppModel: NSObject, ObservableObject {
         }
         cameraService.updatePaths(VaultPaths(profile: access.profile))
         currentProfile = access.profile
+        if access.profile == .decoy {
+            try? passwords.bootstrapExportPasswordIfNeeded(profile: .decoy)
+        }
 
         unlockSessionID = UUID()
         isDefaultGalleryPassword = passwords.isUsingGalleryDefaultPassword(profile: access.profile)
         isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: access.profile)
-        isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
+        isDefaultExportPassword = passwords.isUsingDefaultExportPassword(profile: access.profile)
         vaultEpoch = UUID()
         let epoch = vaultEpoch
         // Queue transient cleanup before the vault becomes visible. The repository's serial
@@ -345,6 +427,10 @@ final class AppModel: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         restoreScreenBrightness()
         exporter.cleanupIdleTempDirectories(excluding: deferredShareDirectories)
+        if let pendingError = pendingCameraErrorAlert {
+            pendingCameraErrorAlert = nil
+            presentAlertWhenActive(pendingError)
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else { return }
@@ -399,13 +485,13 @@ final class AppModel: NSObject, ObservableObject {
     // MARK: - Passwords
 
     func currentExportPassword() -> String? {
-        try? passwords.currentExportPassword()
+        try? passwords.currentExportPassword(profile: currentProfile)
     }
 
     /// True when the saved default export password contains unsupported characters and
     /// must be reset in Settings before it can be used for encrypted exports.
     func isStoredExportPasswordUnsupported() -> Bool {
-        passwords.isStoredExportPasswordUnsupported()
+        passwords.isStoredExportPasswordUnsupported(profile: currentProfile)
     }
 
     /// Re-wraps the vault master key under a new password off the main thread (PBKDF2 is
@@ -443,8 +529,9 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    /// The export password item is shared by both vault profiles; the change is authorized
-    /// with the unlock password of the vault the user is currently in. Runs off the main
+    /// Each vault profile has its own export password item. The change is authorized with
+    /// the unlock password of the vault the user is currently in, so the decoy vault can
+    /// never read or overwrite the primary vault's export password. Runs off the main
     /// thread and delivers completion on the main queue.
     func changeExportPassword(
         galleryPassword: String,
@@ -471,7 +558,7 @@ final class AppModel: NSObject, ObservableObject {
                     return
                 }
                 if case .success = result {
-                    self.isDefaultExportPassword = service.isUsingDefaultExportPassword()
+                    self.isDefaultExportPassword = service.isUsingDefaultExportPassword(profile: profile)
                 }
                 completion(result)
             }
@@ -513,18 +600,23 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    /// Erases the decoy vault and its envelope. Only available from the primary vault.
-    func removeDecoyVault(completion: @escaping () -> Void) {
+    /// Erases the decoy vault, its envelope and its export password. Only available from
+    /// the primary vault. completion(true) means the directory and Keychain items are gone.
+    func removeDecoyVault(completion: @escaping (Bool) -> Void) {
         guard currentProfile == .primary else {
-            completion()
+            completion(false)
             return
         }
         let service = passwords
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            service.removeDecoyVault()
+            let removed = service.removeDecoyVault()
             DispatchQueue.main.async {
-                self?.hasDecoyVaultConfigured = false
-                completion()
+                guard let self = self else {
+                    completion(removed)
+                    return
+                }
+                self.hasDecoyVaultConfigured = service.hasDecoyVaultConfigured
+                completion(removed)
             }
         }
     }
@@ -626,6 +718,7 @@ final class AppModel: NSObject, ObservableObject {
         shouldTerminateAfterLockDrain = false
         PrivacyShield.shared.hide()
         isCovered = false
+        updateSceneCaptureState()
         // System prompts (photo deletion, camera permission, Face ID) can finish while the
         // app is still inactive. Show the held alert only now.
         if let pending = pendingAlertAfterActivation {
@@ -942,7 +1035,7 @@ final class AppModel: NSObject, ObservableObject {
     func enterCamera() {
         guard screen == .calculator, !isStoppingCamera else { return }
         guard !cameraService.isBusy else {
-            alert = AppAlert(title: "相机正在保存", message: "请稍候片刻再进入隐蔽相机。")
+            // Never show camera-related text on the calculator disguise screen.
             return
         }
 
@@ -1019,10 +1112,10 @@ final class AppModel: NSObject, ObservableObject {
 
     private func startBrightnessLock() {
         guard brightnessLockTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.enforceCameraBrightness()
         }
-        timer.tolerance = 0.02
+        timer.tolerance = 0.1
         RunLoop.main.add(timer, forMode: .common)
         brightnessLockTimer = timer
     }
@@ -1070,18 +1163,20 @@ final class AppModel: NSObject, ObservableObject {
                 self.calculatorHasActiveInput = false
                 self.calculatorResetID = UUID()
                 self.screen = .calculator
-                self.presentAlertWhenActive(AppAlert(title: "隐蔽相机", message: message))
+                // Never show camera-related text on the calculator disguise screen. The
+                // message is held and shown on the next gallery unlock.
+                self.pendingCameraErrorAlert = AppAlert(title: "拍摄已中断", message: message)
             }
         }
     }
 
-    private func deliverCameraMedia(_ pending: PendingCameraMedia, completion: @escaping (Bool) -> Void) {
+    private func deliverCameraMedia(_ pending: PendingCameraMedia, completion: @escaping (CameraMediaDeliveryOutcome) -> Void) {
         let profile = cameraSessionProfile
         // If the user already unlocked a different vault profile while the old camera
         // session was draining, leave the raw file in its original `.work/camera` directory
         // for recovery on the next unlock of that profile instead of importing it elsewhere.
         guard currentProfile == profile else {
-            completion(false)
+            completion(.failed)
             return
         }
         let lensTag = pending.lens?.shortTag
@@ -1098,12 +1193,19 @@ final class AppModel: NSObject, ObservableObject {
             expectedProfile: profile
         ) { result in
             switch result {
-            case .success:
-                completion(true)
+            case .success(let item):
+                if pending.liveClipURL != nil, item.liveVideoFileName == nil {
+                    // The photo is safely saved but the paired clip failed to encrypt.
+                    // CameraService removes the raw photo and keeps the raw clip, so the
+                    // next unlock can attach it to the imported photo.
+                    completion(.savedWithoutLiveClip)
+                } else {
+                    completion(.saved)
+                }
             case .failure:
                 // CameraService leaves the raw file in `.work/camera` on failure so it can be
                 // recovered after the next unlock (e.g. Data Protection blocked the write).
-                completion(false)
+                completion(.failed)
             }
         }
     }
@@ -1247,6 +1349,9 @@ final class AppModel: NSObject, ObservableObject {
         var message = "已成功加密导入 \(importedCount) 个项目，可在图库对应分类中查看。"
         if summary.failedCount > 0 {
             message += "\n另有 \(summary.failedCount) 个项目未能导入，其原文件未被改动。"
+        }
+        if summary.partialLiveFailureCount > 0 {
+            message += "\n另有 \(summary.partialLiveFailureCount) 张实况照片仅保存了静态图（动态部分加密失败），已自动保留其在系统相册中的原文件。"
         }
 
         if summary.assetIdentifiers.isEmpty {
@@ -1510,43 +1615,54 @@ final class AppModel: NSObject, ObservableObject {
         let epoch = vaultEpoch
         Task.detached(priority: .userInitiated) { [weak self] in
             let fm = FileManager.default
+            let coordinator = NSFileCoordinator(filePresenter: nil)
             var deletedCount = 0
+            var missingCount = 0
             var failedCount = 0
-
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer {
-                    if accessed {
-                        url.stopAccessingSecurityScopedResource()
+                    if accessed { url.stopAccessingSecurityScopedResource() }
+                }
+                var coordinationError: NSError?
+                var removeError: Error?
+                var existed = false
+                coordinator.coordinate(writingItemAt: url, options: .forDeleting, error: &coordinationError) { targetURL in
+                    guard fm.fileExists(atPath: targetURL.path) else { return }
+                    existed = true
+                    do {
+                        try fm.removeItem(at: targetURL)
+                    } catch {
+                        removeError = error
                     }
                 }
-                do {
-                    if fm.fileExists(atPath: url.path) {
-                        try fm.removeItem(at: url)
-                    }
-                    deletedCount += 1
-                } catch {
+                if !existed && coordinationError == nil && removeError == nil {
+                    missingCount += 1
+                } else if coordinationError != nil || removeError != nil {
                     failedCount += 1
+                } else {
+                    deletedCount += 1
                 }
             }
-
             let deleted = deletedCount
+            let missing = missingCount
             let failed = failedCount
             await MainActor.run { [weak self] in
                 guard let self = self, self.vaultEpoch == epoch else { return }
-                if failed == 0 {
+                if failed == 0 && missing == 0 {
                     self.alert = AppAlert(
                         title: "已删除原文件",
-                        message: "已尝试删除 \(deleted) 个原文件。加密图库中的副本不受影响。"
+                        message: "已删除 \(deleted) 个原文件。加密图库中的副本不受影响。"
                     )
                 } else {
-                    let title = deleted > 0 ? "部分原文件未删除" : "无法删除原文件"
                     var parts: [String] = []
-                    if deleted > 0 {
-                        parts.append("已删除 \(deleted) 个原文件。")
-                    }
-                    parts.append("受系统权限限制无法自动删除该来源的原文件，请前往文件 App 手动删除。")
-                    self.alert = AppAlert(title: title, message: parts.joined(separator: "\n\n"))
+                    if deleted > 0 { parts.append("已删除 \(deleted) 个原文件。") }
+                    if missing > 0 { parts.append("\(missing) 个原文件当前不在本地或无法确认存在，请前往“文件”App 检查。") }
+                    if failed > 0 { parts.append("\(failed) 个原文件受系统权限限制无法删除，请前往“文件”App 手动删除。") }
+                    self.alert = AppAlert(
+                        title: deleted > 0 ? "部分原文件未删除" : "无法删除原文件",
+                        message: parts.joined(separator: "\n\n")
+                    )
                 }
             }
         }

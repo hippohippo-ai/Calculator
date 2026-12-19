@@ -23,7 +23,7 @@ struct AppRootView: View {
             }
             .animation(.easeInOut(duration: 0.16), value: appModel.screen)
 
-            if appModel.isCovered {
+            if appModel.isCovered || (appModel.isSceneCaptured && appModel.screen != .calculator) {
                 Color.black
                     .ignoresSafeArea()
                     .transition(.opacity)
@@ -45,6 +45,7 @@ struct AppRootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: appModel.isCovered)
+        .animation(.easeInOut(duration: 0.18), value: appModel.isSceneCaptured)
         .animation(.easeInOut(duration: 0.18), value: appModel.exportProgress != nil)
         .animation(.easeInOut(duration: 0.18), value: appModel.importProgress != nil)
         .preferredColorScheme(.dark)

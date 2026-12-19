@@ -5,6 +5,10 @@ import Foundation
 /// cache avoids a Keychain round-trip on every calculator `=` press; all access is
 /// serialized with a lock. A transient Keychain read error is never cached, so it cannot
 /// overwrite a persisted cooldown with a default state.
+///
+/// Cooldowns are additionally tracked with `ProcessInfo.systemUptime`, which is monotonic
+/// while the device is running. Moving the system clock forward cannot skip an active
+/// cooldown; a persisted cooldown left over from before a reboot is capped at 300 seconds.
 final class UnlockRateLimiter {
     private struct State: Codable {
         var consecutiveFailures: Int = 0
@@ -15,19 +19,40 @@ final class UnlockRateLimiter {
     private let threshold = 5
     private let stateLock = NSLock()
     private var cachedState: State?
+    /// Monotonic deadline for the current cooldown; 0 when no cooldown is active.
+    private var monotonicCooldownUntil: TimeInterval = 0
 
-    func canAttempt(now: Date = Date()) -> Bool {
+    func canAttempt(
+        now: Date = Date(),
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if let cachedState = cachedState {
-            return now >= cachedState.cooldownUntil
+        if monotonicCooldownUntil > 0 {
+            return uptime >= monotonicCooldownUntil
         }
-        guard let loaded = loadState() else { return true }
-        cachedState = loaded
-        return now >= loaded.cooldownUntil
+        let state: State
+        if let cachedState = cachedState {
+            state = cachedState
+        } else if let loaded = loadState() {
+            cachedState = loaded
+            state = loaded
+        } else {
+            return true
+        }
+        let remaining = state.cooldownUntil.timeIntervalSince(now)
+        guard remaining > 0 else { return true }
+        // A persisted cooldown (for example after a relaunch) is re-anchored to the
+        // monotonic clock so changing the date cannot bypass it. Cap it because uptime
+        // resets on reboot.
+        monotonicCooldownUntil = uptime + min(remaining, 300)
+        return false
     }
 
-    func recordFailure(now: Date = Date()) {
+    func recordFailure(
+        now: Date = Date(),
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
         stateLock.lock()
         defer { stateLock.unlock() }
         let existing: State
@@ -45,6 +70,7 @@ final class UnlockRateLimiter {
             let exponent = min(state.consecutiveFailures - threshold, 4)
             let delay = min(TimeInterval(30 * (1 << exponent)), 300)
             state.cooldownUntil = now.addingTimeInterval(delay)
+            monotonicCooldownUntil = uptime + delay
         }
         cachedState = state
         saveState(state)
@@ -54,6 +80,7 @@ final class UnlockRateLimiter {
         stateLock.lock()
         defer { stateLock.unlock() }
         cachedState = State()
+        monotonicCooldownUntil = 0
         KeychainStore.remove(account: Self.account)
     }
 

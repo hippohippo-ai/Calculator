@@ -8,6 +8,17 @@ enum CameraStopReason {
     case hardLock
 }
 
+/// Result of handing a finished camera file to the vault.
+enum CameraMediaDeliveryOutcome {
+    /// Media (and its paired Live clip, when any) is safely in the vault.
+    case saved
+    /// The still/video is saved, but the paired Live clip could not be encrypted. The raw
+    /// clip stays in `.work/camera` for the next unlock to attach to the imported item.
+    case savedWithoutLiveClip
+    /// Nothing was imported; raw files stay in `.work/camera` for recovery.
+    case failed
+}
+
 /// Camera coordinator. All public methods must be called on the main thread.
 ///
 /// State machine:
@@ -30,9 +41,9 @@ final class CameraService: ObservableObject {
     /// Incremented on each accepted photo trigger; drives the optional indicator flash.
     @Published private(set) var capturePulse = 0
 
-    /// Delivers a finished raw camera file to the vault. The callback receives import success;
-    /// on success the raw file is removed, on failure it stays in `.work/camera` for recovery.
-    var mediaDelivery: ((PendingCameraMedia, @escaping (Bool) -> Void) -> Void)?
+    /// Delivers a finished raw camera file to the vault. The callback reports whether the
+    /// raw files can be removed, the raw Live clip must stay for recovery, or both must stay.
+    var mediaDelivery: ((PendingCameraMedia, @escaping (CameraMediaDeliveryOutcome) -> Void) -> Void)?
     /// Fatal runtime errors after a successful start (session error, writer failure, etc.).
     var onError: ((CameraError) -> Void)?
 
@@ -613,6 +624,9 @@ final class CameraService: ObservableObject {
             }
         }
 
+        // Only give shutter feedback once at least one lens has delivered a frame; taps
+        // before the first frame fail with .notReady and should not look like a capture.
+        guard !firstFrameLenses.isEmpty else { return }
         capturePulse += 1
         if config.hapticsEnabled {
             CameraFeedback.photoCaptured()
@@ -813,16 +827,23 @@ final class CameraService: ObservableObject {
             finishPendingSave()
             return
         }
-        delivery(pending) { [weak self] success in
+        delivery(pending) { [weak self] outcome in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if success {
+                switch outcome {
+                case .saved:
                     try? FileManager.default.removeItem(at: pending.fileURL)
                     if let liveClipURL = pending.liveClipURL {
                         try? FileManager.default.removeItem(at: liveClipURL)
                     }
+                case .savedWithoutLiveClip:
+                    // Remove the already-imported raw photo so it is not imported twice; keep
+                    // the raw companion clip for the next unlock's recovery pass.
+                    try? FileManager.default.removeItem(at: pending.fileURL)
+                case .failed:
+                    // Both raw files stay in `.work/camera` for recovery after next unlock.
+                    break
                 }
-                // On failure the raw file stays in `.work/camera` for recovery after next unlock.
                 self.finishPendingSave()
             }
         }

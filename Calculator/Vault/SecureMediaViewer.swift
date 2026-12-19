@@ -524,6 +524,7 @@ final class LiveClipPlayerUIView: UIView {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         player.isMuted = true
+        player.allowsExternalPlayback = false
         player.actionAtItemEnd = .none
         self.player = player
         super.init(frame: .zero)
@@ -583,7 +584,10 @@ struct SecureVideoPlayerView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         let player = AVPlayer(url: url)
+        // Keep decrypted media off AirPlay, external screens and Picture in Picture.
+        player.allowsExternalPlayback = false
         controller.player = player
+        controller.allowsPictureInPicturePlayback = false
         controller.showsPlaybackControls = true
         controller.videoGravity = .resizeAspect
         controller.updatesNowPlayingInfoCenter = false

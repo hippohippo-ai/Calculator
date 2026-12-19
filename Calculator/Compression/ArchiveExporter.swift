@@ -210,6 +210,15 @@ final class ArchiveExporter {
                             }
                         }
                     }
+                    if stripPhotoMetadata {
+                        // Do not leave the staging file's creation/modification time in ZIP
+                        // headers; 7z already omits timestamps.
+                        let neutralDate = Date(timeIntervalSince1970: 315_532_800)
+                        try? fm.setAttributes(
+                            [.modificationDate: neutralDate, .creationDate: neutralDate],
+                            ofItemAtPath: fileURL.path
+                        )
+                    }
                     let fraction = totalFiles > 0
                         ? 0.03 + 0.32 * Double(index + 1) / Double(totalFiles)
                         : 0.35

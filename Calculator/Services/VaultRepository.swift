@@ -591,22 +591,16 @@ final class VaultRepository: ObservableObject {
         }, completion: completion)
     }
 
-    func moveItem(
-        id: UUID,
+    /// Moves all requested active items into one folder in a single index transaction
+    /// (one encrypted index write and one UI refresh).
+    func moveItems(
+        ids: [UUID],
         toFolderID: UUID,
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) {
-        workerQueue.async { [weak self] in
-            let result: Result<Void, Error>
-            do {
-                guard let self = self else { throw VaultRepositoryError.locked }
-                try self.moveItemLocked(id: id, toFolderID: toFolderID)
-                result = .success(Void())
-            } catch {
-                result = .failure(error)
-            }
-            DispatchQueue.main.async { completion?(result) }
-        }
+        performWorkerOperation({ repo in
+            try repo.moveItemsLocked(ids: Set(ids), toFolderID: toFolderID)
+        }, completion: completion)
     }
 
     /// Moves active items into Recently Deleted without removing their encrypted blobs.
@@ -1009,7 +1003,33 @@ final class VaultRepository: ObservableObject {
         for item in expiredItems {
             removeItemBlobsLocked(item)
         }
+        // Reclaim encrypted files and thumbnails left behind by a crash between blob
+        // encryption and the index commit. Runs only on the serial worker queue during
+        // unlock, so no import or edit can be in flight.
+        cleanupOrphanedBlobsLocked(validItems: loaded.items)
         return loaded
+    }
+
+    private func cleanupOrphanedBlobsLocked(validItems: [VaultItem]) {
+        let fm = FileManager.default
+        var referencedFiles = Set<String>()
+        var referencedThumbs = Set<String>()
+        for item in validItems {
+            referencedFiles.insert(item.encryptedFileName)
+            if let edited = item.editedFileName { referencedFiles.insert(edited) }
+            if let live = item.liveVideoFileName { referencedFiles.insert(live) }
+            if let thumb = item.thumbnailFileName { referencedThumbs.insert(thumb) }
+        }
+        if let files = try? fm.contentsOfDirectory(at: paths.filesDirectory, includingPropertiesForKeys: nil) {
+            for url in files where url.pathExtension == "vlt" && !referencedFiles.contains(url.lastPathComponent) {
+                try? fm.removeItem(at: url)
+            }
+        }
+        if let thumbs = try? fm.contentsOfDirectory(at: paths.thumbnailsDirectory, includingPropertiesForKeys: nil) {
+            for url in thumbs where url.pathExtension == "vltthumb" && !referencedThumbs.contains(url.lastPathComponent) {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     private func saveIndexLocked() throws {
@@ -1188,16 +1208,14 @@ final class VaultRepository: ObservableObject {
         }
         let fm = FileManager.default
         let normalizedExtension = fileExtension.isEmpty ? "jpg" : fileExtension
-        try SecureFileStore.createDirectory(at: paths.stagingDirectory)
-        let stagingURL = paths.stagingDirectory.appendingPathComponent("edit-\(UUID().uuidString).\(normalizedExtension)")
         let newBlobName = "\(UUID().uuidString).vlt"
         let newBlobURL = paths.filesDirectory.appendingPathComponent(newBlobName)
         var createdThumbURL: URL?
 
         do {
-            try SecureFileStore.writeProtected(imageData, to: stagingURL)
-            try VaultCrypto.encryptFile(at: stagingURL, to: newBlobURL, using: key)
-            let thumbName = makeEncryptedThumbnailLocked(for: stagingURL, mediaKind: .photo, key: key)
+            // Encrypt straight from memory: the edited image never touches disk as plaintext.
+            try VaultCrypto.encryptData(imageData, to: newBlobURL, using: key)
+            let thumbName = makeEncryptedThumbnailLocked(fromPhotoData: imageData, key: key)
             if let thumbName = thumbName {
                 createdThumbURL = paths.thumbnailsDirectory.appendingPathComponent(thumbName)
             }
@@ -1217,7 +1235,6 @@ final class VaultRepository: ObservableObject {
                 throw error
             }
 
-            try? fm.removeItem(at: stagingURL)
             if let oldEditedName = existing.editedFileName {
                 try? fm.removeItem(at: paths.filesDirectory.appendingPathComponent(oldEditedName))
             }
@@ -1228,7 +1245,6 @@ final class VaultRepository: ObservableObject {
             publishLocked()
             return updated
         } catch {
-            try? fm.removeItem(at: stagingURL)
             try? fm.removeItem(at: newBlobURL)
             if let createdThumbURL = createdThumbURL,
                createdThumbURL.lastPathComponent != existing.thumbnailFileName {
@@ -1318,6 +1334,25 @@ final class VaultRepository: ObservableObject {
     ) -> String? {
         guard mediaKind != .document else { return nil }
         guard let image = ThumbnailGenerator.makeThumbnail(for: sourceURL, mediaKind: mediaKind),
+              let jpeg = image.jpegData(compressionQuality: 0.72) else {
+            return nil
+        }
+        do {
+            let sealed = try VaultCrypto.seal(jpeg, using: key, authenticating: Self.thumbnailAAD)
+            let name = "\(UUID().uuidString).vltthumb"
+            let url = paths.thumbnailsDirectory.appendingPathComponent(name)
+            try SecureFileStore.writeProtected(sealed, to: url)
+            return name
+        } catch {
+            return nil
+        }
+    }
+
+    private func makeEncryptedThumbnailLocked(
+        fromPhotoData data: Data,
+        key: SymmetricKey
+    ) -> String? {
+        guard let image = ThumbnailGenerator.makePhotoThumbnail(from: data),
               let jpeg = image.jpegData(compressionQuality: 0.72) else {
             return nil
         }
@@ -1509,29 +1544,38 @@ final class VaultRepository: ObservableObject {
         publishLocked()
     }
 
-    private func moveItemLocked(id: UUID, toFolderID: UUID) throws {
+    private func moveItemsLocked(ids: Set<UUID>, toFolderID: UUID) throws {
         guard masterKey != nil, var workingIndex = index else {
             throw VaultRepositoryError.locked
-        }
-        guard let itemPosition = workingIndex.items.firstIndex(where: { $0.id == id && !$0.isTrashed }) else {
-            throw VaultRepositoryError.itemNotFound
         }
         guard let destination = workingIndex.folders.first(where: { $0.id == toFolderID }) else {
             throw VaultRepositoryError.folderNotFound
         }
-        let item = workingIndex.items[itemPosition]
-        guard destination.category == item.category else {
-            throw VaultRepositoryError.invalidMove
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            guard let position = workingIndex.items.firstIndex(where: { $0.id == id && !$0.isTrashed }) else {
+                throw VaultRepositoryError.itemNotFound
+            }
+            guard workingIndex.items[position].category == destination.category else {
+                throw VaultRepositoryError.invalidMove
+            }
         }
-        guard item.folderID != destination.id else { return }
-        let previousFolderID = item.folderID
-        workingIndex.items[itemPosition].folderID = destination.id
+        let previousIndex = workingIndex
+        var changed = false
+        for position in workingIndex.items.indices {
+            let item = workingIndex.items[position]
+            guard ids.contains(item.id), !item.isTrashed else { continue }
+            if item.folderID != destination.id {
+                workingIndex.items[position].folderID = destination.id
+                changed = true
+            }
+        }
+        guard changed else { return }
         index = workingIndex
         do {
             try saveIndexLocked()
         } catch {
-            workingIndex.items[itemPosition].folderID = previousFolderID
-            index = workingIndex
+            index = previousIndex
             throw error
         }
         publishLocked()

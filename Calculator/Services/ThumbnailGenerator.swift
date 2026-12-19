@@ -117,6 +117,21 @@ enum ThumbnailGenerator {
         }
     }
 
+    /// Generates a photo thumbnail directly from in-memory encoded image data.
+    static func makePhotoThumbnail(from data: Data, maxPixelSize: CGFloat = 512) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
     private static func makeImageThumbnail(url: URL, maxPixelSize: CGFloat) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         // ProRAW DNG files carry a processed preview; prefer it, then fall back to a

@@ -30,7 +30,9 @@ struct ExportSheetView: View {
     @State private var customPassword = ""
     @State private var confirmPassword = ""
     @State private var stripMetadata = true
-    @State private var defaultPassword: String?
+    @State private var defaultPasswordLength: Int?
+    /// Non-nil while the user must confirm exporting files whose metadata cannot be stripped.
+    @State private var pendingWarningMode: ExportSecurityMode?
     @State private var errorMessage: String?
     @State private var didLoadDefaults = false
 
@@ -49,6 +51,20 @@ struct ExportSheetView: View {
             }
         }
         return roots.sorted()
+    }
+
+    /// Number of planned files whose metadata cannot be stripped automatically.
+    private var unstrippedMetadataFileCount: Int {
+        plan.files.reduce(into: 0) { count, entry in
+            guard entry.item.mediaKind != .document else { return }
+            let ext = (entry.archivePath as NSString).pathExtension.lowercased()
+            let isVideoEntry = entry.encryptedFileNameOverride != nil || entry.item.mediaKind == .video
+            if isVideoEntry {
+                if !VideoMetadataSanitizer.supportedExtensions.contains(ext) { count += 1 }
+            } else if entry.item.mediaKind == .photo {
+                if !ExifSanitizer.supportedExtensions.contains(ext) { count += 1 }
+            }
+        }
     }
 
     var body: some View {
@@ -104,12 +120,25 @@ struct ExportSheetView: View {
                 errorMessage = nil
                 guard !didLoadDefaults else { return }
                 didLoadDefaults = true
-                defaultPassword = appModel.currentExportPassword()
+                defaultPasswordLength = appModel.currentExportPassword()?.count
                 stripMetadata = appModel.settings.stripMetadataOnExport
-                if defaultPassword == nil {
+                if defaultPasswordLength == nil {
                     useCustomPassword = true
                 }
             }
+        }
+        .alert("部分文件无法清除元数据", isPresented: Binding(
+            get: { pendingWarningMode != nil },
+            set: { if !$0 { pendingWarningMode = nil } }
+        )) {
+            Button("继续导出") {
+                confirmWarningExport()
+            }
+            Button("取消", role: .cancel) {
+                pendingWarningMode = nil
+            }
+        } message: {
+            Text("有 \(unstrippedMetadataFileCount) 个文件不支持自动清除元数据，导出后将保留原始 GPS、设备或拍摄时间信息。")
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -201,6 +230,17 @@ struct ExportSheetView: View {
                 }
             }
             .tint(AppTheme.accent)
+            if stripMetadata, unstrippedMetadataFileCount > 0 {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(AppTheme.warning)
+                        .padding(.top, 1)
+                    Text("所选内容中有 \(unstrippedMetadataFileCount) 个文件（如 DNG / WebP / AVIF / GIF，或 MKV / AVI 等视频）无法自动清除元数据，导出后将保留原始 GPS、设备或拍摄时间信息。")
+                        .font(.footnote)
+                        .foregroundColor(AppTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         } header: {
             Text("隐私元数据")
         } footer: {
@@ -226,11 +266,11 @@ struct ExportSheetView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .onChange(of: confirmPassword) { _, _ in errorMessage = nil }
-            } else if let stored = defaultPassword {
+            } else if let length = defaultPasswordLength {
                 HStack(spacing: 10) {
                     Image(systemName: "key.fill")
                         .foregroundColor(AppTheme.success)
-                    Text("将使用设置中的默认导出密码（\(stored.count) 位）。")
+                    Text("将使用设置中的默认导出密码（\(length) 位）。")
                         .font(.footnote)
                         .foregroundColor(AppTheme.secondaryLabel)
                 }
@@ -351,26 +391,43 @@ struct ExportSheetView: View {
     // MARK: - Export
 
     private func startExport(mode: ExportSecurityMode) {
+        guard let request = preparedRequest(for: mode) else { return }
+        if request.stripMetadata && unstrippedMetadataFileCount > 0 {
+            pendingWarningMode = mode
+            return
+        }
+        onConfirm(request.format, request.password, request.stripMetadata)
+        dismiss()
+    }
+
+    private func confirmWarningExport() {
+        guard let mode = pendingWarningMode else { return }
+        pendingWarningMode = nil
+        guard let request = preparedRequest(for: mode) else { return }
+        onConfirm(request.format, request.password, request.stripMetadata)
+        dismiss()
+    }
+
+    private func preparedRequest(for mode: ExportSecurityMode) -> (format: ArchiveFormat, password: String?, stripMetadata: Bool)? {
         errorMessage = nil
         guard !plan.isEmpty else {
             errorMessage = "所选内容为空，无法导出。"
-            return
+            return nil
         }
 
         switch mode {
         case .plain:
-            onConfirm(.zip, nil, stripMetadata)
-            dismiss()
+            return (.zip, nil, stripMetadata)
         case .encrypted:
             let password: String
             if useCustomPassword {
                 guard PasswordPolicy.isValidExportPassword(customPassword) else {
                     errorMessage = "一次性导出密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
-                    return
+                    return nil
                 }
                 guard customPassword == confirmPassword else {
                     errorMessage = "两次输入的一次性导出密码不一致。"
-                    return
+                    return nil
                 }
                 password = customPassword
             } else {
@@ -378,12 +435,11 @@ struct ExportSheetView: View {
                 // encrypted with the password that is currently saved in Settings.
                 guard let stored = appModel.currentExportPassword() else {
                     errorMessage = "无法读取设置中的默认导出密码（尚未设置，或含有不支持的字符）。请改用一次性密码，或前往“设置 → 修改导出密码”重新设置。"
-                    return
+                    return nil
                 }
                 password = stored
             }
-            onConfirm(format, password, stripMetadata)
-            dismiss()
+            return (format, password, stripMetadata)
         }
     }
 }

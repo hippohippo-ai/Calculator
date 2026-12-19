@@ -82,6 +82,7 @@ enum VaultCrypto {
             throw VaultCryptoError.kdfFailure
         }
         var derived = Data(count: keyByteCount)
+        defer { derived.resetBytes(in: 0..<derived.count) }
         let status = derived.withUnsafeMutableBytes { derivedBytes -> Int32 in
             passwordData.withUnsafeBytes { passwordBytes -> Int32 in
                 salt.withUnsafeBytes { saltBytes -> Int32 in
@@ -186,6 +187,48 @@ enum VaultCrypto {
                 try output.write(contentsOf: sealed)
                 if isFinal { break }
                 pending = next
+                index += 1
+            }
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
+        try SecureFileStore.setCompleteProtection(at: destinationURL)
+    }
+
+    /// Encrypts an in-memory payload straight to disk in VLT2 format, avoiding a temporary
+    /// plaintext file on disk. Used when saving an edited photo that is already in memory.
+    static func encryptData(_ data: Data, to destinationURL: URL, using key: SymmetricKey) throws {
+        let fm = FileManager.default
+        try SecureFileStore.createProtectedEmptyFile(at: destinationURL)
+        do {
+            let fileID = try randomBytes(count: fileIDByteCount)
+            let output = try FileHandle(forWritingTo: destinationURL)
+            defer { try? output.close() }
+            try output.write(contentsOf: fileMagicV2)
+            try output.write(contentsOf: fileID)
+
+            let total = data.count
+            var offset = 0
+            var index: UInt64 = 0
+            while true {
+                let end = min(offset + chunkSize, total)
+                let chunk = offset < end ? data.subdata(in: offset..<end) : Data()
+                let isFinal = end >= total
+                let sealed = try seal(
+                    chunk,
+                    using: key,
+                    authenticating: chunkAADV2(fileID: fileID, index: index, isFinal: isFinal)
+                )
+                guard sealed.count <= Int(UInt32.max) else {
+                    throw VaultCryptoError.sealFailed
+                }
+                var length = UInt32(sealed.count).bigEndian
+                let lengthData = withUnsafeBytes(of: &length) { Data($0) }
+                try output.write(contentsOf: lengthData)
+                try output.write(contentsOf: sealed)
+                if isFinal { break }
+                offset = end
                 index += 1
             }
         } catch {
