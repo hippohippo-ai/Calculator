@@ -13,7 +13,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                if appModel.isDefaultGalleryPassword || appModel.isDefaultExportPassword || appModel.isLegacyGalleryPassword {
+                if appModel.isDefaultGalleryPassword || appModel.isDefaultExportPassword || appModel.isLegacyGalleryPassword || appModel.isStoredExportPasswordUnsupported() {
                     Section {
                         if appModel.isDefaultGalleryPassword {
                             defaultPasswordWarning(
@@ -30,7 +30,13 @@ struct SettingsView: View {
                         if appModel.isDefaultExportPassword {
                             defaultPasswordWarning(
                                 title: "导出密码仍为默认值 0000",
-                                detail: "导出的压缩包会使用该密码加密，建议改为独立的强密码。"
+                                detail: "加密导出的压缩包会使用该密码，建议在“修改导出密码”中改为独立的强密码（需验证图库解锁密码）。"
+                            )
+                        }
+                        if appModel.isStoredExportPasswordUnsupported() {
+                            defaultPasswordWarning(
+                                title: "默认导出密码含有不支持的字符",
+                                detail: "当前保存的默认导出密码包含空格、中文或全角字符等，部分解压工具可能无法识别，无法用于加密导出。请前往“修改导出密码”重新设置（只需验证图库解锁密码）。"
                             )
                         }
                     } header: {
@@ -116,15 +122,13 @@ struct SettingsView: View {
                             icon: "key.fill",
                             color: AppTheme.orange,
                             title: "修改导出密码",
-                            subtitle: appModel.isDefaultExportPassword
-                                ? "当前为默认密码 0000 · 独立于图库解锁密码"
-                                : "仅用于加密 .zip / .7z 导出 · 4–128 位"
+                            subtitle: exportPasswordSubtitle
                         )
                     }
                 } header: {
                     Text("双密码管理")
                 } footer: {
-                    Text("两套密码完全独立并分别保存在系统钥匙串（Keychain）中：图库解锁密码为 6 位数字或运算符（+ − × ÷）组合，只负责解锁；导出密码只负责加密压缩包。修改任意一个都不会影响另一个。")
+                    Text("两套密码分别保存在系统钥匙串（Keychain）中：图库解锁密码为 6 位数字或运算符（+ − × ÷）组合，只负责解锁；导出密码只负责加密压缩包（4–128 位英文字母、数字和英文符号）。修改导出密码时验证的是当前图库解锁密码，而不是原导出密码；修改任意一个都不会影响另一个。")
                 }
 
                 Section {
@@ -261,6 +265,15 @@ struct SettingsView: View {
             return "开启后可选择使用 Face ID：每次输入正确的图库解锁密码后，还需通过面容 ID 验证才能进入隐藏图库。只有硬件支持 Face ID 且已录入面容的设备才能开启；开启前会先进行一次面容 ID 验证。"
         }
         return "开启后，在计算器输入正确解锁密码并按 = 后，还需通过 Face ID 验证才会进入隐藏图库；关闭时输入密码后直接进入。开启前会先验证一次面容 ID。如果之后在系统设置中移除或停用面容 ID，将自动关闭此选项并使用密码直接解锁；面容 ID 暂时锁定期间需先用设备密码解锁设备。"
+    }
+
+    private var exportPasswordSubtitle: String {
+        if appModel.isStoredExportPasswordUnsupported() {
+            return "当前密码含不支持的字符 · 请重新设置"
+        }
+        return appModel.isDefaultExportPassword
+            ? "当前为默认密码 0000 · 修改时验证图库解锁密码"
+            : "仅用于加密 .zip / .7z 导出 · 修改时验证图库解锁密码"
     }
 
     private var cameraSummary: String {

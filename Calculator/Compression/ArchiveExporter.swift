@@ -23,7 +23,7 @@ enum ArchiveExportError: LocalizedError {
         case .busy:
             return "已有导出任务正在进行，请稍候。"
         case .packagingFailed(let detail):
-            return "加密打包失败：\(detail)"
+            return "打包失败：\(detail)"
         case .filesystem(let detail):
             return detail
         }
@@ -61,7 +61,7 @@ private final class ArchiveProgressRelay {
 /// Runs exports on its own serial queue:
 /// 1. creates a protected session directory under `.VaultData/tmp/export/<UUID>/`,
 /// 2. decrypts selected vault items into a protected `staging/` tree,
-/// 3. creates the encrypted `.zip` or `.7z` archive,
+/// 3. creates the encrypted `.zip` / `.7z` archive (or a plain `.zip` when `password` is nil),
 /// 4. deletes plaintext staging immediately,
 /// 5. hands the archive URL + owning session directory to the caller for sharing.
 /// `cleanup(share:)` (or `cancelAndCleanup()` on lock) erases the whole session directory.
@@ -92,16 +92,23 @@ final class ArchiveExporter {
     func export(
         plan: ExportPlan,
         format: ArchiveFormat,
-        password: String,
+        password: String?,
         exportTempDirectory: URL? = nil,
         stripPhotoMetadata: Bool = false,
         decryptItem: @escaping ExportItemDecryptor,
         progress: @escaping (Double, String) -> Void,
         completion: @escaping (Result<ExportShareRequest, Error>) -> Void
     ) {
-        guard PasswordPolicy.isValidExportPassword(password) else {
+        if let password = password {
+            guard PasswordPolicy.isValidExportPassword(password) else {
+                DispatchQueue.main.async {
+                    completion(.failure(ArchiveExportError.packagingFailed("导出密码无效。")))
+                }
+                return
+            }
+        } else if format != .zip {
             DispatchQueue.main.async {
-                completion(.failure(ArchiveExportError.packagingFailed("导出密码无效。")))
+                completion(.failure(ArchiveExportError.packagingFailed("普通导出仅支持 ZIP 格式。")))
             }
             return
         }
@@ -198,13 +205,21 @@ final class ArchiveExporter {
                 if self.isCancelled(sessionID: sessionID) {
                     throw ArchiveExportError.cancelled
                 }
+                let isEncrypted = password != nil
                 self.report(
                     progress,
                     fraction: 0.36,
-                    message: format == .zip ? "正在创建 AES-256 加密 ZIP…" : "正在创建 LZMA2 加密 7z…"
+                    message: isEncrypted
+                        ? (format == .zip ? "正在创建 AES-256 加密 ZIP…" : "正在创建 LZMA2 加密 7z…")
+                        : "正在创建普通 ZIP…"
                 )
                 let relay = ArchiveProgressRelay(base: 0.36, span: 0.61) { value in
-                    let message = format == .zip ? "正在写入加密 ZIP…" : "正在压缩并加密 7z…"
+                    let message: String
+                    if isEncrypted {
+                        message = format == .zip ? "正在写入加密 ZIP…" : "正在压缩并加密 7z…"
+                    } else {
+                        message = "正在写入 ZIP…"
+                    }
                     self.report(progress, fraction: value, message: message)
                 }
 
@@ -218,6 +233,9 @@ final class ArchiveExporter {
                         progress: { relay.update($0) }
                     )
                 case .sevenZip:
+                    guard let password = password else {
+                        throw ArchiveExportError.packagingFailed("7z 导出必须设置密码。")
+                    }
                     let control = SevenZipWriteControl()
                     self.setAbortHandler(sessionID: sessionID) { control.abort() }
                     try SevenZipArchiveWriter.write(
@@ -246,7 +264,7 @@ final class ArchiveExporter {
                     }
                     result = .failure(ArchiveExportError.cancelled)
                 } else {
-                    self.report(progress, fraction: 1.0, message: "加密打包完成")
+                    self.report(progress, fraction: 1.0, message: password == nil ? "打包完成" : "加密打包完成")
                     let request = ExportShareRequest(url: archiveURL, sessionDirectory: sessionDir, format: format)
                     result = .success(request)
                 }

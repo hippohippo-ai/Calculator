@@ -21,3 +21,5 @@ Package.resolved
 
 # Agent workspace metadata
 .freebuff/
+project_num.txt
+create_bundle.py

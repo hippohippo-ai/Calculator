@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum PasswordChangeKind: Equatable {
     case gallery
@@ -11,17 +12,19 @@ enum PasswordChangeKind: Equatable {
         }
     }
 
-    var oldPasswordTitle: String {
+    /// First field: the original gallery unlock password for `.gallery`; the current
+    /// gallery unlock password (not the old export password) for `.export`.
+    var authPasswordTitle: String {
         switch self {
         case .gallery: return "原图库解锁密码"
-        case .export: return "原导出密码"
+        case .export: return "图库解锁密码"
         }
     }
 
     var newPasswordTitle: String {
         switch self {
         case .gallery: return "新图库解锁密码（6 位数字或运算符）"
-        case .export: return "新导出密码（4–128 位）"
+        case .export: return "新导出密码（4–128 位，英文、数字、符号）"
         }
     }
 
@@ -32,17 +35,17 @@ enum PasswordChangeKind: Equatable {
         }
     }
 
-    var oldPlaceholder: String {
+    var authPlaceholder: String {
         switch self {
         case .gallery: return "输入原解锁密码"
-        case .export: return "输入原导出密码"
+        case .export: return "输入当前图库解锁密码（数字或 + − × ÷）"
         }
     }
 
     var newPlaceholder: String {
         switch self {
         case .gallery: return "输入 6 位新密码（数字或 + − × ÷）"
-        case .export: return "输入 4–128 位新密码"
+        case .export: return "输入 4–128 位新密码（英文、数字、符号）"
         }
     }
 
@@ -54,13 +57,14 @@ enum PasswordChangeKind: Equatable {
     }
 }
 
-/// Independent password change form. Verifies the original password of the selected
-/// password type first, then writes only that type's Keychain material.
+/// Password change form. `.gallery` verifies the original unlock password; `.export`
+/// verifies the current gallery unlock password instead of the old export password.
+/// Only the selected password type's Keychain material is written.
 struct ChangePasswordView: View {
     let kind: PasswordChangeKind
 
     @EnvironmentObject private var appModel: AppModel
-    @State private var oldPassword = ""
+    @State private var authPassword = ""
     @State private var newPassword = ""
     @State private var confirmPassword = ""
     @State private var errorMessage: String?
@@ -69,7 +73,7 @@ struct ChangePasswordView: View {
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
-        case old
+        case auth
         case new
         case confirm
     }
@@ -90,10 +94,10 @@ struct ChangePasswordView: View {
 
             Section {
                 passwordField(
-                    title: kind.oldPasswordTitle,
-                    placeholder: kind.oldPlaceholder,
-                    text: $oldPassword,
-                    field: .old,
+                    title: kind.authPasswordTitle,
+                    placeholder: kind.authPlaceholder,
+                    text: $authPassword,
+                    field: .auth,
                     submitLabel: .next
                 )
                 passwordField(
@@ -111,7 +115,7 @@ struct ChangePasswordView: View {
                     submitLabel: .done
                 )
             } header: {
-                Text("验证并修改")
+                Text(kind == .export ? "验证图库解锁密码并修改" : "验证并修改")
             } footer: {
                 Text(footerText)
             }
@@ -164,7 +168,9 @@ struct ChangePasswordView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
-                if kind == .gallery {
+                // Operator keys are offered for gallery password fields: every field for
+                // `.gallery`, and only the unlock-password field for `.export`.
+                if kind == .gallery || focusedField == .auth {
                     ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
                         Button(symbol) {
                             insertGallerySymbol(symbol)
@@ -191,10 +197,11 @@ struct ChangePasswordView: View {
             }
             return "修改前必须验证原图库解锁密码。新密码必须为 6 位，由数字 0–9 和运算符 + − × ÷ 组合而成；在计算器输入后按 = 解锁。此操作只更换图库解锁密码，不会重新加密图库文件，也不会影响导出密码。"
         case .export:
+            let rule = "新密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
             if appModel.isDefaultExportPassword {
-                return "当前导出密码仍为初始默认值 0000。请先在“原导出密码”中输入 0000，再设置独立的导出密码。新密码长度为 4–128 位，不能包含换行或控制字符。"
+                return "当前导出密码仍为初始默认值 0000。修改导出密码前，请先验证当前图库解锁密码（不是原导出密码）。\(rule)"
             }
-            return "修改前必须验证原导出密码。新密码长度为 4–128 位，不能包含换行或控制字符。导出密码只用于 .zip / .7z 导出加密，与图库解锁密码完全独立，也不会影响已导出的压缩包。"
+            return "修改前必须验证当前图库解锁密码（不是原导出密码）。\(rule)导出密码只用于 .zip / .7z 导出加密，不会影响已导出的压缩包。"
         }
     }
 
@@ -203,12 +210,12 @@ struct ChangePasswordView: View {
         case .gallery:
             return "密码不会以明文保存在任何偏好设置中：钥匙串只保存加盐派生校验值与包裹后的图库主密钥。"
         case .export:
-            return "导出密码独立保存在钥匙串的独立条目中，仅用于生成加密压缩包。"
+            return "导出密码独立保存在钥匙串的独立条目中，仅用于生成加密压缩包；修改时验证的是当前图库解锁密码。"
         }
     }
 
     private var canSubmit: Bool {
-        !oldPassword.isEmpty && !newPassword.isEmpty && !confirmPassword.isEmpty && newPassword == confirmPassword
+        !authPassword.isEmpty && !newPassword.isEmpty && !confirmPassword.isEmpty && newPassword == confirmPassword
     }
 
     @ViewBuilder
@@ -229,19 +236,14 @@ struct ChangePasswordView: View {
                 .submitLabel(submitLabel)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .keyboardType(kind == .gallery ? .numberPad : .default)
+                .keyboardType(keyboardType(for: field))
                 .onSubmit {
                     advanceFocus(from: field)
                 }
                 .onChange(of: text.wrappedValue) { _, newValue in
-                    if kind == .gallery {
-                        let limit = field == .old ? PasswordPolicy.legacyGalleryMaxLength : PasswordPolicy.galleryLength
-                        let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: limit)
-                        if filtered != newValue {
-                            text.wrappedValue = filtered
-                        }
-                    } else if newValue.count > PasswordPolicy.exportMaxLength {
-                        text.wrappedValue = String(newValue.prefix(PasswordPolicy.exportMaxLength))
+                    let filtered = filteredInput(newValue, for: field)
+                    if filtered != newValue {
+                        text.wrappedValue = filtered
                     }
                     errorMessage = nil
                     successMessage = nil
@@ -250,19 +252,46 @@ struct ChangePasswordView: View {
         .padding(.vertical, 3)
     }
 
+    private func keyboardType(for field: Field) -> UIKeyboardType {
+        switch kind {
+        case .gallery:
+            return .numberPad
+        case .export:
+            return field == .auth ? .numberPad : .default
+        }
+    }
+
+    /// Fields that accept the gallery password alphabet (digits and + − × ÷).
+    private func isGalleryInputField(_ field: Field) -> Bool {
+        kind == .gallery || field == .auth
+    }
+
+    private func filteredInput(_ raw: String, for field: Field) -> String {
+        if isGalleryInputField(field) {
+            let limit = field == .auth ? PasswordPolicy.legacyGalleryMaxLength : PasswordPolicy.galleryLength
+            return PasswordPolicy.normalizeGalleryInput(raw, maxLength: limit)
+        }
+        if raw.count > PasswordPolicy.exportMaxLength {
+            return String(raw.prefix(PasswordPolicy.exportMaxLength))
+        }
+        return raw
+    }
+
     private func insertGallerySymbol(_ symbol: String) {
         switch focusedField {
-        case .old:
-            oldPassword = PasswordPolicy.normalizeGalleryInput(
-                oldPassword + symbol,
+        case .auth:
+            authPassword = PasswordPolicy.normalizeGalleryInput(
+                authPassword + symbol,
                 maxLength: PasswordPolicy.legacyGalleryMaxLength
             )
         case .new:
+            guard isGalleryInputField(.new) else { return }
             newPassword = PasswordPolicy.normalizeGalleryInput(
                 newPassword + symbol,
                 maxLength: PasswordPolicy.galleryLength
             )
         case .confirm:
+            guard isGalleryInputField(.confirm) else { return }
             confirmPassword = PasswordPolicy.normalizeGalleryInput(
                 confirmPassword + symbol,
                 maxLength: PasswordPolicy.galleryLength
@@ -286,7 +315,7 @@ struct ChangePasswordView: View {
 
     private func advanceFocus(from field: Field) {
         switch field {
-        case .old:
+        case .auth:
             focusedField = .new
         case .new:
             focusedField = .confirm
@@ -302,8 +331,8 @@ struct ChangePasswordView: View {
         errorMessage = nil
         successMessage = nil
 
-        guard !oldPassword.isEmpty else {
-            errorMessage = "请输入\(kind.oldPasswordTitle)。"
+        guard !authPassword.isEmpty else {
+            errorMessage = "请输入\(kind.authPasswordTitle)。"
             return
         }
         guard !newPassword.isEmpty else {
@@ -314,7 +343,7 @@ struct ChangePasswordView: View {
             errorMessage = "两次输入的新密码不一致。"
             return
         }
-        guard newPassword != oldPassword else {
+        if kind == .gallery, newPassword == authPassword {
             errorMessage = "新密码不能与原密码相同。"
             return
         }
@@ -330,19 +359,21 @@ struct ChangePasswordView: View {
                 return
             }
             do {
-                try appModel.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword)
+                try appModel.changeGalleryPassword(oldPassword: authPassword, newPassword: newPassword)
                 handleSuccess("图库解锁密码已修改为新的 6 位密码。下次解锁请使用新密码；导出密码保持不变。")
             } catch {
                 errorMessage = errorText(error)
             }
         case .export:
             guard PasswordPolicy.isValidExportPassword(newPassword) else {
-                errorMessage = "新导出密码长度必须为 4–128 位，且不能包含换行或控制字符。"
+                errorMessage = "新导出密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
                 return
             }
             do {
-                try appModel.changeExportPassword(oldPassword: oldPassword, newPassword: newPassword)
-                handleSuccess("导出密码已修改。之后导出将默认使用新密码；图库解锁密码保持不变。")
+                try appModel.changeExportPassword(galleryPassword: authPassword, newPassword: newPassword)
+                handleSuccess("导出密码已修改。之后加密导出将默认使用新密码；图库解锁密码保持不变。")
+            } catch PasswordServiceError.newPasswordMatchesOld {
+                errorMessage = "新导出密码不能与原导出密码相同。"
             } catch {
                 errorMessage = errorText(error)
             }
@@ -350,7 +381,7 @@ struct ChangePasswordView: View {
     }
 
     private func handleSuccess(_ message: String) {
-        oldPassword = ""
+        authPassword = ""
         newPassword = ""
         confirmPassword = ""
         successMessage = message

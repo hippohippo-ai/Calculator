@@ -397,6 +397,12 @@ final class AppModel: NSObject, ObservableObject {
         try? passwords.currentExportPassword()
     }
 
+    /// True when the saved default export password contains unsupported characters and
+    /// must be reset in Settings before it can be used for encrypted exports.
+    func isStoredExportPasswordUnsupported() -> Bool {
+        passwords.isStoredExportPasswordUnsupported()
+    }
+
     func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
         let profile = currentProfile
         try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword, profile: profile)
@@ -404,8 +410,14 @@ final class AppModel: NSObject, ObservableObject {
         isLegacyGalleryPassword = passwords.isUsingLegacyGalleryPasswordFormat(profile: profile)
     }
 
-    func changeExportPassword(oldPassword: String, newPassword: String) throws {
-        try passwords.changeExportPassword(oldPassword: oldPassword, newPassword: newPassword)
+    /// The export password item is shared by both vault profiles; the change is authorized
+    /// with the unlock password of the vault the user is currently in.
+    func changeExportPassword(galleryPassword: String, newPassword: String) throws {
+        try passwords.changeExportPassword(
+            galleryPassword: galleryPassword,
+            newPassword: newPassword,
+            profile: currentProfile
+        )
         isDefaultExportPassword = passwords.isUsingDefaultExportPassword()
     }
 
@@ -1039,12 +1051,17 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Export
 
-    func startExport(plan: ExportPlan, format: ArchiveFormat, password: String, stripMetadata: Bool) {
+    func startExport(plan: ExportPlan, format: ArchiveFormat, password: String?, stripMetadata: Bool) {
         guard screen == .vault, exportProgress == nil, shareRequest == nil else { return }
         let epoch = vaultEpoch
         let profile = currentProfile
+        let isPlain = password == nil
         exportCancelled = false
-        exportProgress = ExportProgressInfo(fraction: 0.0, message: "正在准备加密导出…")
+        exportProgress = ExportProgressInfo(
+            fraction: 0.0,
+            message: isPlain ? "正在准备导出…" : "正在准备加密导出…",
+            isPlain: isPlain
+        )
 
         exporter.export(
             plan: plan,
@@ -1060,7 +1077,7 @@ final class AppModel: NSObject, ObservableObject {
             },
             progress: { [weak self] fraction, message in
                 guard let self = self, self.vaultEpoch == epoch, self.exportProgress != nil else { return }
-                self.exportProgress = ExportProgressInfo(fraction: fraction, message: message)
+                self.exportProgress = ExportProgressInfo(fraction: fraction, message: message, isPlain: isPlain)
             },
             completion: { [weak self] result in
                 guard let self = self else {
@@ -1108,7 +1125,11 @@ final class AppModel: NSObject, ObservableObject {
         guard exportProgress != nil, !exportCancelled else { return }
         exportCancelled = true
         if let progress = exportProgress {
-            exportProgress = ExportProgressInfo(fraction: progress.fraction, message: "正在取消导出…")
+            exportProgress = ExportProgressInfo(
+                fraction: progress.fraction,
+                message: "正在取消导出…",
+                isPlain: progress.isPlain
+            )
         }
         exporter.cancelAndCleanup(excluding: deferredShareDirectories)
     }

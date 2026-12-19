@@ -17,21 +17,22 @@ enum ZipArchiveWriteError: LocalizedError, Equatable {
         case .cancelled:
             return "导出已取消。"
         case .failed:
-            return "创建加密 ZIP 失败。"
+            return "创建 ZIP 失败。"
         case .missingOutput:
-            return "加密 ZIP 文件未能生成。"
+            return "ZIP 文件未能生成。"
         }
     }
 }
 
-/// Creates an AES-encrypted ZIP from the protected staging tree using `SSZipArchive`.
-/// Entries are written one by one so cancellation can stop between files and explicit
-/// folder entries preserve empty folders from the export plan.
+/// Creates a ZIP from the protected staging tree using `SSZipArchive`.
+/// With a password, file entries use AES-256; with `nil`, the ZIP is a plain unencrypted
+/// archive. Entries are written one by one so cancellation can stop between files and
+/// explicit folder entries preserve empty folders from the export plan.
 enum ZipArchiveWriter {
     static func write(
         stagingDirectory: URL,
         archiveURL: URL,
-        password: String,
+        password: String?,
         shouldCancel: () -> Bool,
         progress: @escaping (Double) -> Void
     ) throws {
@@ -90,11 +91,15 @@ enum ZipArchiveWriter {
                 if shouldCancel() {
                     throw ZipArchiveWriteError.cancelled
                 }
-                // `writeFolder` appends the trailing slash itself.
+                // `writeFolder` appends the trailing slash itself. `SSZipArchive` never uses
+                // AES for folder entries (it falls back to ZipCrypto when given a password),
+                // so empty folders are written unencrypted in both plain and encrypted ZIPs.
+                // They carry no data, and mixing ZipCrypto with AES-256 file entries in one
+                // archive makes some extractors reject the correct password.
                 guard archive.writeFolder(
                     atPath: entry.url.path,
                     withFolderName: entry.relativePath,
-                    withPassword: password
+                    withPassword: nil
                 ) else {
                     throw ZipArchiveWriteError.failed
                 }
@@ -111,7 +116,7 @@ enum ZipArchiveWriter {
                     withFileName: entry.relativePath,
                     compressionLevel: -1,
                     password: password,
-                    aes: true
+                    aes: password != nil
                 ) else {
                     throw ZipArchiveWriteError.failed
                 }

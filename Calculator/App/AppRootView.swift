@@ -63,7 +63,8 @@ struct AppRootView: View {
     }
 }
 
-/// Blocking overlay shown while an archive is being decrypted, compressed and encrypted.
+/// Blocking overlay shown while an archive is being decrypted and packaged
+/// (plain ZIP or encrypted ZIP / 7z).
 struct ExportProgressOverlay: View {
     let progress: ExportProgressInfo
     let onCancel: () -> Void
@@ -73,10 +74,10 @@ struct ExportProgressOverlay: View {
             Color.black.opacity(0.62)
                 .ignoresSafeArea()
             VStack(spacing: 16) {
-                Image(systemName: "lock.doc.fill")
+                Image(systemName: progress.isPlain ? "doc.zipper" : "lock.doc.fill")
                     .font(.system(size: 34, weight: .semibold))
                     .foregroundColor(AppTheme.accent)
-                Text("正在加密导出")
+                Text(progress.isPlain ? "正在导出" : "正在加密导出")
                     .font(.headline)
                 ProgressView(value: min(max(progress.fraction, 0.0), 1.0))
                     .progressViewStyle(.linear)

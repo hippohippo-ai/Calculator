@@ -16,6 +16,8 @@ enum PasswordPolicy {
     static let defaultGalleryPassword: String? = "000000"
     static let legacyDefaultGalleryPassword: String? = "0000"
     static let defaultExportPassword: String? = "0000"
+    /// Shared rule text used by every export password validation message.
+    static let exportPasswordRuleText = "4–128 位，只能包含英文字母、数字和英文符号（不能包含空格、中文、全角字符或控制字符）"
 
     /// Bounds of any key sequence the calculator may offer to the unlock handler.
     static let candidateMinLength = legacyGalleryMinLength
@@ -88,11 +90,14 @@ enum PasswordPolicy {
         }
     }
 
+    /// Export passwords are typed into third-party unzip tools, and the ZIP AES writer
+    /// rejects passwords longer than 128 bytes. Allowing only printable ASCII (no spaces)
+    /// keeps one character equal to one byte so every extractor derives the same key.
     static func isValidExportPassword(_ password: String) -> Bool {
         let scalars = password.unicodeScalars
         guard scalars.count >= exportMinLength, scalars.count <= exportMaxLength else { return false }
         return scalars.allSatisfy { scalar in
-            !CharacterSet.controlCharacters.contains(scalar) && !CharacterSet.newlines.contains(scalar)
+            scalar.value >= 0x21 && scalar.value <= 0x7E
         }
     }
 }
@@ -118,6 +123,7 @@ struct UnlockedVaultAccess {
 
 enum PasswordServiceError: LocalizedError, Equatable {
     case incorrectPassword
+    case incorrectGalleryPassword
     case invalidNewGalleryPassword
     case invalidNewExportPassword
     case newPasswordMatchesOld
@@ -129,10 +135,12 @@ enum PasswordServiceError: LocalizedError, Equatable {
         switch self {
         case .incorrectPassword:
             return "原密码不正确。"
+        case .incorrectGalleryPassword:
+            return "图库解锁密码不正确。"
         case .invalidNewGalleryPassword:
             return "图库解锁密码必须为 6 位，由数字和运算符（+ − × ÷）组成。"
         case .invalidNewExportPassword:
-            return "导出密码长度必须为 4–128 位，且不能包含换行或控制字符。"
+            return "导出密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
         case .newPasswordMatchesOld:
             return "新密码不能与原密码相同。"
         case .notInitialized:
@@ -332,6 +340,14 @@ final class PasswordService {
         return password
     }
 
+    /// True when an export password item exists but breaks the current character rules
+    /// (for example, a legacy password with spaces, Chinese or full-width characters).
+    func isStoredExportPasswordUnsupported() -> Bool {
+        guard let data = KeychainStore.data(for: Self.exportPasswordAccount) else { return false }
+        guard let password = String(data: data, encoding: .utf8) else { return true }
+        return !PasswordPolicy.isValidExportPassword(password)
+    }
+
     func isUsingDefaultExportPassword() -> Bool {
         guard let data = KeychainStore.data(for: Self.exportPasswordAccount),
               let password = String(data: data, encoding: .utf8),
@@ -341,24 +357,23 @@ final class PasswordService {
         return VaultCrypto.constantTimeEquals(Data(password.utf8), Data(defaultPassword.utf8))
     }
 
-    /// Verifies only the export password. It has no effect on the gallery unlock password.
-    func verifyExportPassword(_ password: String) throws -> Bool {
-        guard PasswordPolicy.isValidExportPassword(password) else { return false }
-        let current = try currentExportPassword()
-        return VaultCrypto.constantTimeEquals(Data(password.utf8), Data(current.utf8))
-    }
-
-    /// Changes only the export password after verifying its own previous value.
-    func changeExportPassword(oldPassword: String, newPassword: String) throws {
+    /// Changes only the export password. The change is authorized by the current vault's
+    /// gallery unlock password (the previous export password is not requested). It has no
+    /// effect on the gallery unlock password.
+    func changeExportPassword(
+        galleryPassword: String,
+        newPassword: String,
+        profile: VaultProfile = .primary
+    ) throws {
         guard PasswordPolicy.isValidExportPassword(newPassword) else {
             throw PasswordServiceError.invalidNewExportPassword
         }
-        guard oldPassword != newPassword else {
-            throw PasswordServiceError.newPasswordMatchesOld
+        guard verifyGalleryPassword(galleryPassword, profile: profile) else {
+            throw PasswordServiceError.incorrectGalleryPassword
         }
-        let current = try currentExportPassword()
-        guard VaultCrypto.constantTimeEquals(Data(oldPassword.utf8), Data(current.utf8)) else {
-            throw PasswordServiceError.incorrectPassword
+        if let current = try? currentExportPassword(),
+           VaultCrypto.constantTimeEquals(Data(newPassword.utf8), Data(current.utf8)) {
+            throw PasswordServiceError.newPasswordMatchesOld
         }
         try saveExportPassword(newPassword)
     }

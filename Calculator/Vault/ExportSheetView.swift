@@ -8,18 +8,20 @@ struct PendingExport: Identifiable {
 
 /// Export parameters captured by the sheet. The gallery starts the export only after the
 /// sheet has fully dismissed, so the share sheet can never race with a dismissing sheet.
+/// `password == nil` means a plain, unencrypted ZIP export.
 struct ExportStartRequest {
     let plan: ExportPlan
     let format: ArchiveFormat
-    let password: String
+    let password: String?
     let stripMetadata: Bool
 }
 
-/// Export configuration panel: format (AES-256 ZIP or LZMA2 + encrypted-header 7z) and
-/// password (stored export password by default, or a temporary custom password).
+/// Two-step export panel.
+/// Step 1 chooses the export option (plain unencrypted ZIP or encrypted archive).
+/// Step 2 holds only the settings that belong to the chosen option.
 struct ExportSheetView: View {
     let pending: PendingExport
-    let onConfirm: (ArchiveFormat, String, Bool) -> Void
+    let onConfirm: (ArchiveFormat, String?, Bool) -> Void
 
     @EnvironmentObject private var appModel: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -30,6 +32,7 @@ struct ExportSheetView: View {
     @State private var stripMetadata = true
     @State private var defaultPassword: String?
     @State private var errorMessage: String?
+    @State private var didLoadDefaults = false
 
     private var plan: ExportPlan { pending.plan }
 
@@ -74,103 +77,18 @@ struct ExportSheetView: View {
                 }
 
                 Section {
-                    ForEach(ArchiveFormat.allCases) { candidate in
-                        Button {
-                            format = candidate
-                            errorMessage = nil
-                        } label: {
-                            formatRow(candidate)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } header: {
-                    Text("压缩与加密格式")
-                } footer: {
-                    Text(format.subtitle)
-                }
-
-                Section {
-                    Toggle(isOn: $stripMetadata) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("清除照片 GPS 与拍摄信息（EXIF）")
-                                .font(.system(size: 14, weight: .medium))
-                            Text("仅处理 JPG / HEIC / PNG / TIFF；DNG 原片保持原样。")
-                                .font(.system(size: 11))
-                                .foregroundColor(AppTheme.secondaryLabel)
-                        }
-                    }
-                    .tint(AppTheme.accent)
-                } header: {
-                    Text("隐私元数据")
-                } footer: {
-                    Text("开启后会重新编码导出的照片并移除 GPS、设备型号、拍摄时间等 EXIF / IPTC 信息，同时保留画面方向。")
-                }
-
-                Section {
-                    Picker("导出密码来源", selection: $useCustomPassword.animation()) {
-                        Text("使用设置中的导出密码").tag(false)
-                        Text("本次使用自定义密码").tag(true)
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-
-                    if useCustomPassword {
-                        SecureField("自定义导出密码（4–128 位）", text: $customPassword)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onChange(of: customPassword) { _, _ in errorMessage = nil }
-                        SecureField("再次输入自定义导出密码", text: $confirmPassword)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onChange(of: confirmPassword) { _, _ in errorMessage = nil }
-                    } else if let stored = defaultPassword {
-                        HStack(spacing: 10) {
-                            Image(systemName: "key.fill")
-                                .foregroundColor(AppTheme.success)
-                            Text("将使用设置中的导出密码（\(stored.count) 位）。")
-                                .font(.footnote)
-                                .foregroundColor(AppTheme.secondaryLabel)
-                        }
-                        if appModel.isDefaultExportPassword {
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundColor(AppTheme.warning)
-                                    .padding(.top, 1)
-                                Text("导出密码仍为初始默认值 0000，建议导出后在设置中修改。")
-                                    .font(.footnote)
-                                    .foregroundColor(AppTheme.warning)
-                            }
-                        }
-                    } else {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundColor(AppTheme.warning)
-                                .padding(.top, 1)
-                            Text("无法读取设置中的导出密码，请改用“本次使用自定义密码”，或稍后在设置中重新设置导出密码。")
-                                .font(.footnote)
-                                .foregroundColor(AppTheme.warning)
+                    ForEach(ExportSecurityMode.allCases) { mode in
+                        NavigationLink(value: mode) {
+                            modeRow(mode)
                         }
                     }
                 } header: {
-                    Text("加密密码")
+                    Text("导出选项")
                 } footer: {
-                    Text("导出密码独立于图库解锁密码。选择“本次自定义密码”不会修改设置中的导出密码，也不会被保存。")
-                }
-
-                if let errorMessage = errorMessage {
-                    Section {
-                        Label {
-                            Text(errorMessage)
-                                .font(.footnote)
-                                .foregroundColor(AppTheme.danger)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundColor(AppTheme.danger)
-                        }
-                    }
+                    Text("先选择导出方式，再在下一步设置该方式的具体参数。")
                 }
             }
-            .navigationTitle("加密导出")
+            .navigationTitle("导出")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -178,13 +96,14 @@ struct ExportSheetView: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("开始导出") {
-                        startExport()
-                    }
-                }
+            }
+            .navigationDestination(for: ExportSecurityMode.self) { mode in
+                settingsForm(for: mode)
             }
             .onAppear {
+                errorMessage = nil
+                guard !didLoadDefaults else { return }
+                didLoadDefaults = true
                 defaultPassword = appModel.currentExportPassword()
                 stripMetadata = appModel.settings.stripMetadataOnExport
                 if defaultPassword == nil {
@@ -195,6 +114,172 @@ struct ExportSheetView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
+
+    // MARK: - Step 2: settings for the chosen option
+
+    @ViewBuilder
+    private func settingsForm(for mode: ExportSecurityMode) -> some View {
+        Form {
+            if mode == .plain {
+                plainInfoSection
+                metadataSection
+            } else {
+                formatSection
+                metadataSection
+                passwordSection
+            }
+            errorSection
+        }
+        .navigationTitle(mode == .plain ? "普通导出设置" : "加密导出设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            // Drop errors raised on the other step so they never leak across steps.
+            errorMessage = nil
+        }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("开始导出") {
+                    startExport(mode: mode)
+                }
+            }
+        }
+    }
+
+    private var plainInfoSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "doc.zipper")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(AppTheme.accent)
+                    .frame(width: 30)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("普通 ZIP（.zip）")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(AppTheme.label)
+                    Text("不加密、不设置密码，任何设备都能直接解压；压缩包内的文件名与内容都未加密。")
+                        .font(.system(size: 12))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("普通导出（不加密）")
+        } footer: {
+            Text("如导出内容包含隐私照片，建议返回上一步改用“加密导出”。")
+        }
+    }
+
+    private var formatSection: some View {
+        Section {
+            ForEach(ArchiveFormat.allCases) { candidate in
+                Button {
+                    format = candidate
+                    errorMessage = nil
+                } label: {
+                    formatRow(candidate)
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text("压缩与加密格式")
+        } footer: {
+            Text(format.subtitle)
+        }
+    }
+
+    private var metadataSection: some View {
+        Section {
+            Toggle(isOn: $stripMetadata) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("清除照片 GPS 与拍摄信息（EXIF）")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("仅处理 JPG / HEIC / PNG / TIFF；DNG 原片保持原样。")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppTheme.secondaryLabel)
+                }
+            }
+            .tint(AppTheme.accent)
+        } header: {
+            Text("隐私元数据")
+        } footer: {
+            Text("开启后会重新编码导出的照片并移除 GPS、设备型号、拍摄时间等 EXIF / IPTC 信息，同时保留画面方向。")
+        }
+    }
+
+    private var passwordSection: some View {
+        Section {
+            Picker("导出密码来源", selection: $useCustomPassword.animation()) {
+                Text("使用设置中的默认导出密码").tag(false)
+                Text("本次使用一次性密码").tag(true)
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+
+            if useCustomPassword {
+                SecureField("一次性导出密码（4–128 位，英文、数字、符号）", text: $customPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onChange(of: customPassword) { _, _ in errorMessage = nil }
+                SecureField("再次输入一次性导出密码", text: $confirmPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onChange(of: confirmPassword) { _, _ in errorMessage = nil }
+            } else if let stored = defaultPassword {
+                HStack(spacing: 10) {
+                    Image(systemName: "key.fill")
+                        .foregroundColor(AppTheme.success)
+                    Text("将使用设置中的默认导出密码（\(stored.count) 位）。")
+                        .font(.footnote)
+                        .foregroundColor(AppTheme.secondaryLabel)
+                }
+                if appModel.isDefaultExportPassword {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(AppTheme.warning)
+                            .padding(.top, 1)
+                        Text("导出密码仍为初始默认值 0000，建议导出后在设置中修改。")
+                            .font(.footnote)
+                            .foregroundColor(AppTheme.warning)
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(AppTheme.warning)
+                        .padding(.top, 1)
+                    Text("无法读取设置中的默认导出密码（尚未设置，或含有不支持的字符）。请改用“本次使用一次性密码”，或前往“设置 → 修改导出密码”重新设置（只需验证图库解锁密码）。")
+                        .font(.footnote)
+                        .foregroundColor(AppTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            Text("加密密码")
+        } footer: {
+            Text("默认导出密码保存在系统钥匙串中，只能包含英文字母、数字和英文符号，避免部分解压工具无法识别中文、全角字符或空格。一次性密码只用于本次导出，不会被保存，也不会修改默认导出密码。")
+        }
+    }
+
+    @ViewBuilder
+    private var errorSection: some View {
+        if let errorMessage = errorMessage {
+            Section {
+                Label {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundColor(AppTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(AppTheme.danger)
+                }
+            }
+        }
+    }
+
+    // MARK: - Rows
 
     private func summaryRow(title: String, value: String, systemImage: String) -> some View {
         HStack(spacing: 12) {
@@ -212,6 +297,28 @@ struct ExportSheetView: View {
                 .multilineTextAlignment(.trailing)
                 .lineLimit(2)
         }
+    }
+
+    private func modeRow(_ mode: ExportSecurityMode) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: mode.systemImage)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(AppTheme.accent)
+                .frame(width: 30)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(mode.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(AppTheme.label)
+                Text(mode.subtitle)
+                    .font(.system(size: 12))
+                    .foregroundColor(AppTheme.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 
     private func formatRow(_ candidate: ArchiveFormat) -> some View {
@@ -241,33 +348,42 @@ struct ExportSheetView: View {
         .contentShape(Rectangle())
     }
 
-    private func startExport() {
+    // MARK: - Export
+
+    private func startExport(mode: ExportSecurityMode) {
         errorMessage = nil
         guard !plan.isEmpty else {
             errorMessage = "所选内容为空，无法导出。"
             return
         }
 
-        let password: String
-        if useCustomPassword {
-            guard PasswordPolicy.isValidExportPassword(customPassword) else {
-                errorMessage = "自定义导出密码长度必须为 4–128 位，且不能包含换行或控制字符。"
-                return
+        switch mode {
+        case .plain:
+            onConfirm(.zip, nil, stripMetadata)
+            dismiss()
+        case .encrypted:
+            let password: String
+            if useCustomPassword {
+                guard PasswordPolicy.isValidExportPassword(customPassword) else {
+                    errorMessage = "一次性导出密码必须为 \(PasswordPolicy.exportPasswordRuleText)。"
+                    return
+                }
+                guard customPassword == confirmPassword else {
+                    errorMessage = "两次输入的一次性导出密码不一致。"
+                    return
+                }
+                password = customPassword
+            } else {
+                // Read the stored default fresh at export time so the archive is always
+                // encrypted with the password that is currently saved in Settings.
+                guard let stored = appModel.currentExportPassword() else {
+                    errorMessage = "无法读取设置中的默认导出密码（尚未设置，或含有不支持的字符）。请改用一次性密码，或前往“设置 → 修改导出密码”重新设置。"
+                    return
+                }
+                password = stored
             }
-            guard customPassword == confirmPassword else {
-                errorMessage = "两次输入的自定义导出密码不一致。"
-                return
-            }
-            password = customPassword
-        } else {
-            guard let stored = defaultPassword ?? appModel.currentExportPassword() else {
-                errorMessage = "无法读取设置中的导出密码，请改用自定义密码。"
-                return
-            }
-            password = stored
+            onConfirm(format, password, stripMetadata)
+            dismiss()
         }
-
-        onConfirm(format, password, stripMetadata)
-        dismiss()
     }
 }

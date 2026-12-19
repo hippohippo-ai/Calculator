@@ -1,5 +1,34 @@
 import SwiftUI
 
+/// High-level export choice shown on the first step of the export panel.
+enum ExportSecurityMode: String, CaseIterable, Identifiable {
+    case plain
+    case encrypted
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .plain: return "普通导出（不加密）"
+        case .encrypted: return "加密导出"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .plain: return "直接打包为普通 ZIP，不设置密码，任何设备都能直接解压。"
+        case .encrypted: return "使用密码加密压缩包，解压时需要输入密码。"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .plain: return "doc.zipper"
+        case .encrypted: return "lock.doc.fill"
+        }
+    }
+}
+
 enum ArchiveFormat: String, CaseIterable, Identifiable {
     case zip
     case sevenZip
@@ -38,6 +67,8 @@ enum ArchiveFormat: String, CaseIterable, Identifiable {
 struct ExportProgressInfo: Equatable {
     let fraction: Double
     let message: String
+    /// True for an unencrypted plain ZIP export (drives the overlay title and icon).
+    var isPlain: Bool = false
 }
 
 struct ImportProgressInfo: Equatable {
