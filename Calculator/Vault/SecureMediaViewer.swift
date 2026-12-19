@@ -171,11 +171,17 @@ private struct SingleMediaPageView: View {
         }
     }
 
+    /// Unedited Live photo. Mirrors the gallery thumbnail badge so the viewer always shows
+    /// LIVE for the same items, even while the clip is still being prepared.
+    private var hasLivePhoto: Bool {
+        item.isLivePhoto && !item.isEdited
+    }
+
     /// Companion-clip playback works the same for system Live Photo `.mov` movies and
     /// legacy `.mp4` silent clips. It is only available while the photo shows its unedited
     /// original; editing keeps the original and its clip intact, so reverting restores it.
     private var livePlaybackEnabled: Bool {
-        item.isLivePhoto && !item.isEdited && preparedLiveURL != nil
+        hasLivePhoto && preparedLiveURL != nil
     }
 
     @ViewBuilder
@@ -225,6 +231,8 @@ private struct SingleMediaPageView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("播放实况视频")
+        } else if hasLivePhoto {
+            badgeLabel(icon: "livephoto", text: "LIVE")
         } else if item.isEdited {
             badgeLabel(icon: "crop.rotate", text: "已编辑 · 显示修改后的版本")
         }
@@ -429,9 +437,10 @@ private struct SingleMediaPageView: View {
     }
 
     /// Decrypts the Live companion clip (system `.mov` or silent `.mp4`) into a protected
-    /// temporary file, verifies that `AVPlayer` can actually play it, and exposes it for
-    /// long-press or full-screen playback. A missing or unplayable clip never blocks the
-    /// still photo; the LIVE badge simply stays hidden.
+    /// temporary file, remuxes legacy fragmented MP4s when needed, verifies that `AVPlayer`
+    /// can actually play it, and exposes it for long-press or full-screen playback. A missing
+    /// or unplayable clip never blocks the still photo; the LIVE badge stays visible and
+    /// playback becomes available once the clip is ready.
     private func loadLiveClip(encryptedFileName: String) async {
         do {
             let url = try await repository.prepareAuxiliaryViewerFileAsync(
@@ -442,15 +451,19 @@ private struct SingleMediaPageView: View {
                 repository.removeViewerFile(at: url)
                 return
             }
-            guard await isPlayableVideo(at: url) else {
+            let playbackURL = await progressivePlaybackURL(for: url)
+            if playbackURL != url {
                 repository.removeViewerFile(at: url)
-                return
             }
             guard !Task.isCancelled else {
-                repository.removeViewerFile(at: url)
+                repository.removeViewerFile(at: playbackURL)
                 return
             }
-            preparedLiveURL = url
+            guard await isPlayableVideo(at: playbackURL) else {
+                repository.removeViewerFile(at: playbackURL)
+                return
+            }
+            preparedLiveURL = playbackURL
         } catch {
             // Live motion is optional; keep showing the still photo.
         }

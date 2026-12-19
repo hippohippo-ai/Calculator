@@ -389,30 +389,6 @@ final class AppModel: NSObject, ObservableObject {
         try? passwords.currentExportPassword()
     }
 
-    /// Verifies the current gallery unlock password without touching the vault session.
-    /// Used by the password gate in front of the Settings screen. A stale result from a
-    /// previous vault session is always rejected.
-    func verifyGalleryPassword(_ password: String, completion: @escaping (Bool) -> Void) {
-        guard screen == .vault else {
-            completion(false)
-            return
-        }
-        let epoch = vaultEpoch
-        let profile = currentProfile
-        let service = passwords
-        let workQueue = passwordWorkQueue
-        workQueue.async { [weak self] in
-            let isValid = service.verifyGalleryPassword(password, profile: profile)
-            DispatchQueue.main.async {
-                guard let self = self, self.screen == .vault, self.vaultEpoch == epoch else {
-                    completion(false)
-                    return
-                }
-                completion(isValid)
-            }
-        }
-    }
-
     func changeGalleryPassword(oldPassword: String, newPassword: String) throws {
         let profile = currentProfile
         try passwords.changeGalleryPassword(oldPassword: oldPassword, newPassword: newPassword, profile: profile)

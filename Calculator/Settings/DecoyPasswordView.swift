@@ -57,19 +57,14 @@ struct DecoyPasswordView: View {
                 }
             } else {
                 Section {
-                    SecureField("主图库解锁密码", text: $primaryPassword)
-                        .focused($focusedField, equals: .primary)
-                        .keyboardType(.numberPad)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: primaryPassword) { _, newValue in
-                            let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: PasswordPolicy.legacyGalleryMaxLength)
-                            if filtered != newValue {
-                                primaryPassword = filtered
-                            }
-                            errorMessage = nil
-                            successMessage = nil
-                        }
+                    passwordField(
+                        title: "主图库解锁密码",
+                        placeholder: "输入当前主图库解锁密码",
+                        text: $primaryPassword,
+                        field: .primary,
+                        allowOperators: !appModel.isLegacyGalleryPassword,
+                        maxLength: PasswordPolicy.legacyGalleryMaxLength
+                    )
                 } header: {
                     Text("验证主图库")
                 } footer: {
@@ -77,36 +72,26 @@ struct DecoyPasswordView: View {
                 }
 
                 Section {
-                    SecureField("诱饵密码（6 位数字或 + − × ÷）", text: $decoyPassword)
-                        .focused($focusedField, equals: .decoy)
-                        .keyboardType(.numberPad)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: decoyPassword) { _, newValue in
-                            let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: PasswordPolicy.galleryLength)
-                            if filtered != newValue {
-                                decoyPassword = filtered
-                            }
-                            errorMessage = nil
-                            successMessage = nil
-                        }
-                    SecureField("再次输入诱饵密码", text: $confirmDecoyPassword)
-                        .focused($focusedField, equals: .confirm)
-                        .keyboardType(.numberPad)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: confirmDecoyPassword) { _, newValue in
-                            let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: PasswordPolicy.galleryLength)
-                            if filtered != newValue {
-                                confirmDecoyPassword = filtered
-                            }
-                            errorMessage = nil
-                            successMessage = nil
-                        }
+                    passwordField(
+                        title: "诱饵密码（6 位数字或 + − × ÷）",
+                        placeholder: "输入 6 位诱饵密码",
+                        text: $decoyPassword,
+                        field: .decoy,
+                        allowOperators: true,
+                        maxLength: PasswordPolicy.galleryLength
+                    )
+                    passwordField(
+                        title: "再次输入诱饵密码",
+                        placeholder: "再次输入 6 位诱饵密码",
+                        text: $confirmDecoyPassword,
+                        field: .confirm,
+                        allowOperators: true,
+                        maxLength: PasswordPolicy.galleryLength
+                    )
                 } header: {
                     Text("设置诱饵密码")
                 } footer: {
-                    Text("诱饵密码必须为 6 位数字或运算符（+ − × ÷）组合，且不能与主图库密码相同。请务必记住该密码；忘记后无法从主图库恢复诱饵图库内容。")
+                    Text("诱饵密码必须为 6 位，由数字和运算符（+ − × ÷）组成，且不能与主图库密码相同。点输入框下方的运算符按钮即可输入运算符。请务必记住该密码；忘记后无法从主图库恢复诱饵图库内容。")
                 }
 
                 Section {
@@ -125,7 +110,21 @@ struct DecoyPasswordView: View {
                         }
                         .padding(.vertical, 4)
                     }
-                    .disabled(!canSubmit || isSubmitting)
+                    .disabled(isSubmitting)
+
+                    if let requirement = unmetRequirement {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .foregroundColor(AppTheme.secondaryLabel)
+                                .padding(.top, 1)
+                            Text(requirement.message)
+                                .font(.system(size: 12))
+                                .foregroundColor(AppTheme.secondaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } footer: {
+                    Text("开启后，在计算器输入诱饵密码并按 = 即可进入独立的诱饵图库；诱饵图库中不会显示此设置入口。")
                 }
             }
 
@@ -162,14 +161,6 @@ struct DecoyPasswordView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
-                if focusedField != .primary || !appModel.isLegacyGalleryPassword {
-                    ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
-                        Button(symbol) {
-                            insert(symbol)
-                        }
-                        .accessibilityLabel(operatorAccessibilityLabel(symbol))
-                    }
-                }
                 Spacer()
                 Button("完成") {
                     focusedField = nil
@@ -186,32 +177,94 @@ struct DecoyPasswordView: View {
         }
     }
 
-    private var canSubmit: Bool {
-        !primaryPassword.isEmpty
-            && PasswordPolicy.isValidGalleryPassword(decoyPassword)
-            && decoyPassword == confirmDecoyPassword
+    // MARK: - Fields
+
+    @ViewBuilder
+    private func passwordField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        field: Field,
+        allowOperators: Bool,
+        maxLength: Int
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(AppTheme.secondaryLabel)
+            SecureField(placeholder, text: text)
+                .font(.system(size: 16))
+                .focused($focusedField, equals: field)
+                .keyboardType(.numberPad)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onChange(of: text.wrappedValue) { _, newValue in
+                    let filtered = PasswordPolicy.normalizeGalleryInput(newValue, maxLength: maxLength)
+                    if filtered != newValue {
+                        text.wrappedValue = filtered
+                    }
+                    errorMessage = nil
+                    successMessage = nil
+                }
+            if allowOperators {
+                HStack(spacing: 8) {
+                    ForEach(PasswordPolicy.galleryOperators, id: \.self) { symbol in
+                        Button {
+                            append(symbol, to: text, maxLength: maxLength, focus: field)
+                        } label: {
+                            Text(symbol)
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(AppTheme.accent)
+                                .frame(width: 40, height: 32)
+                                .background(AppTheme.accent.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(operatorAccessibilityLabel(symbol))
+                    }
+                }
+                .padding(.top, 1)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
-    private func insert(_ symbol: String) {
-        switch focusedField {
-        case .primary:
-            primaryPassword = PasswordPolicy.normalizeGalleryInput(
-                primaryPassword + symbol,
-                maxLength: PasswordPolicy.legacyGalleryMaxLength
-            )
-        case .decoy:
-            decoyPassword = PasswordPolicy.normalizeGalleryInput(
-                decoyPassword + symbol,
-                maxLength: PasswordPolicy.galleryLength
-            )
-        case .confirm:
-            confirmDecoyPassword = PasswordPolicy.normalizeGalleryInput(
-                confirmDecoyPassword + symbol,
-                maxLength: PasswordPolicy.galleryLength
-            )
-        case .none:
-            break
+    // MARK: - Validation
+
+    private struct UnmetRequirement {
+        let message: String
+        let field: Field
+    }
+
+    /// The first unmet requirement for enabling the decoy vault, or nil when the form is ready.
+    private var unmetRequirement: UnmetRequirement? {
+        if primaryPassword.isEmpty {
+            return UnmetRequirement(message: "请先输入当前主图库解锁密码。", field: .primary)
         }
+        if decoyPassword.isEmpty {
+            return UnmetRequirement(message: "请设置 6 位诱饵密码（数字或 + − × ÷）。", field: .decoy)
+        }
+        if !PasswordPolicy.isValidGalleryPassword(decoyPassword) {
+            return UnmetRequirement(
+                message: "诱饵密码需为 6 位，只能包含数字和 + − × ÷，当前已输入 \(decoyPassword.count) 位。",
+                field: .decoy
+            )
+        }
+        if confirmDecoyPassword.isEmpty {
+            return UnmetRequirement(message: "请再次输入诱饵密码。", field: .confirm)
+        }
+        if confirmDecoyPassword != decoyPassword {
+            return UnmetRequirement(message: "两次输入的诱饵密码不一致。", field: .confirm)
+        }
+        if decoyPassword == primaryPassword {
+            return UnmetRequirement(message: "诱饵密码不能与主图库解锁密码相同。", field: .decoy)
+        }
+        return nil
+    }
+
+    private func append(_ symbol: String, to text: Binding<String>, maxLength: Int, focus field: Field) {
+        text.wrappedValue = PasswordPolicy.normalizeGalleryInput(text.wrappedValue + symbol, maxLength: maxLength)
+        focusedField = field
         errorMessage = nil
         successMessage = nil
     }
@@ -228,17 +281,14 @@ struct DecoyPasswordView: View {
 
     private func submit() {
         guard !isSubmitting else { return }
-        focusedField = nil
         errorMessage = nil
         successMessage = nil
-        guard PasswordPolicy.isValidGalleryPassword(decoyPassword) else {
-            errorMessage = "诱饵密码必须为 6 位，由数字和运算符（+ − × ÷）组成。"
+        if let requirement = unmetRequirement {
+            focusedField = requirement.field
+            errorMessage = requirement.message
             return
         }
-        guard decoyPassword == confirmDecoyPassword else {
-            errorMessage = "两次输入的诱饵密码不一致。"
-            return
-        }
+        focusedField = nil
         isSubmitting = true
         appModel.configureDecoyPassword(primaryPassword: primaryPassword, decoyPassword: decoyPassword) { result in
             isSubmitting = false

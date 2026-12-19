@@ -1475,7 +1475,7 @@ struct VaultHomeView: View {
     private func sheetContent(_ sheet: VaultSheet) -> some View {
         switch sheet {
         case .settings:
-            SettingsGateView()
+            SettingsView()
                 .environmentObject(appModel)
                 .environmentObject(appModel.settings)
                 .environmentObject(repository)

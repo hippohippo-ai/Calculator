@@ -47,29 +47,45 @@ enum PasswordPolicy {
 
     /// Filters raw text down to canonical gallery-password characters and caps its length.
     /// ASCII "-", "*" and "/" map to "−", "×" and "÷" so hardware keyboards and pasted
-    /// text work the same as the on-screen operator keys.
+    /// text work the same as the on-screen operator keys. Full-width digits and symbols and
+    /// common dash variants fold to the same canonical characters.
     static func normalizeGalleryInput(_ raw: String, maxLength: Int) -> String {
         guard maxLength > 0 else { return "" }
         var result = ""
         result.reserveCapacity(maxLength)
         for character in raw {
-            let normalized: Character
-            switch character {
-            case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+":
-                normalized = character
-            case "-", "−":
-                normalized = "−"
-            case "*", "×":
-                normalized = "×"
-            case "/", "÷":
-                normalized = "÷"
-            default:
-                continue
-            }
+            guard let normalized = canonicalGalleryCharacter(character) else { continue }
             if result.count >= maxLength { break }
             result.append(normalized)
         }
         return result
+    }
+
+    private static func canonicalGalleryCharacter(_ character: Character) -> Character? {
+        switch character {
+        case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+":
+            return character
+        case "-", "−", "–", "—", "－":
+            return "−"
+        case "*", "×", "✕", "✖", "＊":
+            return "×"
+        case "/", "÷", "／":
+            return "÷"
+        case "＋":
+            return "+"
+        case "０": return "0"
+        case "１": return "1"
+        case "２": return "2"
+        case "３": return "3"
+        case "４": return "4"
+        case "５": return "5"
+        case "６": return "6"
+        case "７": return "7"
+        case "８": return "8"
+        case "９": return "9"
+        default:
+            return nil
+        }
     }
 
     static func isValidExportPassword(_ password: String) -> Bool {

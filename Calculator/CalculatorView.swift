@@ -225,7 +225,7 @@ struct CalculatorView: View {
         case "±": return "正负号"
         case "%": return "百分比"
         case ".": return "小数点"
-        case "AC", "C": return "清除"
+        case "AC": return "清除"
         default: return title
         }
     }

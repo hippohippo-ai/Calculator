@@ -11,7 +11,7 @@ enum CalculatorOperation: Equatable {
 /// Real iOS-style calculator engine.
 ///
 /// All arithmetic is evaluated with `Decimal`. Independently, the engine records the raw
-/// key sequence of digits and operators (+ − × ÷) typed since the last boundary (`=`, C/AC,
+/// key sequence of digits and operators (+ − × ÷) typed since the last boundary (`=`, AC,
 /// or a non-password key such as `.` or %). When `=` is pressed and that sequence has a
 /// candidate length (4–12 keys), it is offered to the unlock handler before the normal
 /// calculation runs. This lets a six-character password mix digits and operators, for
@@ -49,14 +49,8 @@ final class CalculatorEngine: ObservableObject {
 
     // MARK: - Button labels
 
-    /// Shows "AC" when there is nothing to clear, otherwise "C" like the system calculator.
-    var clearButtonTitle: String {
-        if isError { return "AC" }
-        if !isEnteringNumber, pendingOperation == nil, currentValueText == "0" {
-            return "AC"
-        }
-        return "C"
-    }
+    /// Always shows "AC". The button clears the whole calculation.
+    var clearButtonTitle: String { "AC" }
 
     // MARK: - Input
 
@@ -181,16 +175,7 @@ final class CalculatorEngine: ObservableObject {
     }
 
     func clear() {
-        if isError || clearButtonTitle == "AC" {
-            clearAll()
-        } else {
-            currentValueText = "0"
-            pureDigits = nil
-            passwordCandidate = ""
-            isEnteringNumber = false
-            hasPendingOperand = false
-            updateDisplay()
-        }
+        clearAll()
     }
 
     func clearAll() {
